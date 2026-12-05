@@ -219,11 +219,74 @@ class UpdateManager:
         )
         return payload
 
+    async def _resolve_branch(self, git_bin: str) -> tuple[int, str]:
+        """Resolve the current local branch name unambiguously even with duplicate refs."""
+        rc_sym, out_sym = await self._run_git(git_bin, "symbolic-ref", "--quiet", "HEAD")
+        if rc_sym == 0:
+            ref = out_sym.strip()
+            if ref.startswith("refs/heads/"):
+                ref = ref.removeprefix("refs/heads/")
+            elif ref.startswith("heads/"):
+                ref = ref.removeprefix("heads/")
+            if ref:
+                return 0, ref
+
+        rc_head, out_head = await self._run_git(git_bin, "rev-parse", "--verify", "HEAD")
+        if rc_head == 0:
+            return 0, "HEAD"
+        return rc_sym or rc_head, out_sym.strip() or out_head.strip()
+
+    async def _fetch_branch(
+        self,
+        git_bin: str,
+        branch: str,
+        quiet: bool = True,
+        stream_lines: bool = False,
+    ) -> tuple[int, str]:
+        """Fetch `branch` into `refs/remotes/origin/<branch>`, unshallowing if needed."""
+        refspec = f"+refs/heads/{branch}:refs/remotes/origin/{branch}"
+        base_args = ["fetch", "--quiet"] if quiet else ["fetch"]
+        step = "fetching" if stream_lines else None
+
+        if (self.repo_root / ".git" / "shallow").is_file():
+            rc_unshallow, out_unshallow = await self._run_git(
+                git_bin,
+                *base_args,
+                "--unshallow",
+                "origin",
+                refspec,
+                step=step,
+                stream_lines=stream_lines,
+                timeout_s=60.0,
+            )
+            if rc_unshallow == 0:
+                return rc_unshallow, out_unshallow
+
+        rc_fetch, out_fetch = await self._run_git(
+            git_bin,
+            *base_args,
+            "origin",
+            refspec,
+            step=step,
+            stream_lines=stream_lines,
+            timeout_s=45.0,
+        )
+        if rc_fetch != 0:
+            rc_fetch, out_fetch = await self._run_git(
+                git_bin,
+                *base_args,
+                "origin",
+                step=step,
+                stream_lines=stream_lines,
+                timeout_s=45.0,
+            )
+        return rc_fetch, out_fetch
+
     async def _inspect_git_state(self, git_bin: str, fetch: bool) -> Optional[str]:
         """Collect current HEAD, dirty state, optional fetch, and upstream diff."""
         await self._run_git(git_bin, "update-index", "-q", "--refresh")
 
-        rc_branch, out_branch = await self._run_git(git_bin, "rev-parse", "--abbrev-ref", "HEAD")
+        rc_branch, out_branch = await self._resolve_branch(git_bin)
         if rc_branch != 0:
             self._cached_status["git_available"] = False
             return out_branch.strip() or "Unable to read active Git branch"
@@ -241,13 +304,7 @@ class UpdateManager:
         fetch_error: Optional[str] = None
         if fetch:
             if branch and branch != "HEAD":
-                rc_fetch, out_fetch = await self._run_git(
-                    git_bin, "fetch", "--quiet", "origin", branch, timeout_s=45.0
-                )
-                if rc_fetch != 0:
-                    rc_fetch, out_fetch = await self._run_git(
-                        git_bin, "fetch", "--quiet", "origin", timeout_s=45.0
-                    )
+                rc_fetch, out_fetch = await self._fetch_branch(git_bin, branch, quiet=True)
                 self._checked_at = _utc_now()
                 if rc_fetch != 0:
                     fetch_error = out_fetch.strip() or "Failed to fetch updates from origin"
@@ -265,7 +322,7 @@ class UpdateManager:
         changed_files: list[str] = []
 
         if branch and branch != "HEAD":
-            upstream_ref = f"origin/{branch}"
+            upstream_ref = f"refs/remotes/origin/{branch}"
             rc_up, _ = await self._run_git(git_bin, "rev-parse", "--verify", upstream_ref)
             if rc_up == 0:
                 _, rem_short = await self._run_git(git_bin, "rev-parse", "--short", upstream_ref)
@@ -381,7 +438,7 @@ class UpdateManager:
                     detail=f"No .git repository found in {self.repo_root}",
                 )
 
-            rc_branch, out_branch = await self._run_git(git_bin, "rev-parse", "--abbrev-ref", "HEAD")
+            rc_branch, out_branch = await self._resolve_branch(git_bin)
             branch = out_branch.strip()
             if rc_branch != 0 or not branch or branch == "HEAD":
                 raise HTTPException(
@@ -406,24 +463,9 @@ class UpdateManager:
     async def _run_update_pipeline(self, git_bin: str, branch: str) -> None:
         try:
             # 1. Fetch latest refs from origin
-            rc_fetch, out_fetch = await self._run_git(
-                git_bin,
-                "fetch",
-                "origin",
-                branch,
-                step="fetching",
-                stream_lines=True,
-                timeout_s=45.0,
+            rc_fetch, out_fetch = await self._fetch_branch(
+                git_bin, branch, quiet=False, stream_lines=True
             )
-            if rc_fetch != 0:
-                rc_fetch, out_fetch = await self._run_git(
-                    git_bin,
-                    "fetch",
-                    "origin",
-                    step="fetching",
-                    stream_lines=True,
-                    timeout_s=45.0,
-                )
             self._checked_at = _utc_now()
             if rc_fetch != 0:
                 self._fail_update(
@@ -434,12 +476,12 @@ class UpdateManager:
 
             rc_old, out_old = await self._run_git(git_bin, "rev-parse", "HEAD")
             old_head = out_old.strip()
-            upstream_ref = f"origin/{branch}"
+            upstream_ref = f"refs/remotes/origin/{branch}"
             rc_rem, out_rem = await self._run_git(git_bin, "rev-parse", "--verify", upstream_ref)
             if rc_old != 0 or rc_rem != 0:
                 self._fail_update(
                     "fetching",
-                    out_rem.strip() or f"Upstream ref {upstream_ref} not found",
+                    out_rem.strip() or f"Upstream ref origin/{branch} not found",
                 )
                 return
 
@@ -455,14 +497,20 @@ class UpdateManager:
                 return
 
             self._append_log(
-                "fetching", f"Found {behind_count} incoming commit(s) on {upstream_ref}."
+                "fetching", f"Found {behind_count} incoming commit(s) on origin/{branch}."
             )
 
             # 2. Fast-forward pull
             self._phase = "pulling"
             self._append_log("pulling", f"Running git pull --ff-only origin {branch}...")
             rc_pull, out_pull = await self._run_git(
-                git_bin, "pull", "--ff-only", "origin", branch, step="pulling", stream_lines=True
+                git_bin,
+                "pull",
+                "--ff-only",
+                "origin",
+                f"refs/heads/{branch}",
+                step="pulling",
+                stream_lines=True,
             )
             if rc_pull != 0:
                 detail = out_pull.strip().splitlines()[-1] if out_pull.strip() else "non-fast-forward or conflict"

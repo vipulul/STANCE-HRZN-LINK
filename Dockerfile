@@ -52,11 +52,10 @@ RUN if [ ! -d .git ]; then \
       && git fetch --depth=20 origin "${GIT_BRANCH}" \
       && git reset --mixed "origin/${GIT_BRANCH}"; \
     else \
+      rm -f ".git/refs/tags/${GIT_BRANCH}" ".git/refs/remotes/${GIT_BRANCH}"; \
       git remote set-url origin "${GIT_REPO_URL}" 2>/dev/null || git remote add origin "${GIT_REPO_URL}"; \
-      git config remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; \
-      if [ "$(git rev-parse --abbrev-ref HEAD)" = "HEAD" ]; then \
-        git checkout -B "${GIT_BRANCH}"; \
-      fi; \
+      git config --replace-all remote.origin.fetch "+refs/heads/*:refs/remotes/origin/*"; \
+      git checkout -B "${GIT_BRANCH}"; \
     fi \
     && git update-ref "refs/remotes/origin/${GIT_BRANCH}" HEAD \
     && (git branch --set-upstream-to="origin/${GIT_BRANCH}" "${GIT_BRANCH}" || true)
