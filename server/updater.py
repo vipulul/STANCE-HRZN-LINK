@@ -284,6 +284,8 @@ class UpdateManager:
 
     async def _inspect_git_state(self, git_bin: str, fetch: bool) -> Optional[str]:
         """Collect current HEAD, dirty state, optional fetch, and upstream diff."""
+        if Path("/opt/hrzn-builtin-plugins").is_dir():
+            await self._run_git(git_bin, "checkout", "--", "web/package-lock.json")
         await self._run_git(git_bin, "update-index", "-q", "--refresh")
 
         rc_branch, out_branch = await self._resolve_branch(git_bin)
@@ -502,6 +504,8 @@ class UpdateManager:
 
             # 2. Fast-forward pull
             self._phase = "pulling"
+            if Path("/opt/hrzn-builtin-plugins").is_dir():
+                await self._run_git(git_bin, "checkout", "--", "web/package-lock.json")
             self._append_log("pulling", f"Running git pull --ff-only origin {branch}...")
             rc_pull, out_pull = await self._run_git(
                 git_bin,
@@ -605,7 +609,7 @@ class UpdateManager:
                         "Installing frontend dependencies (npm install)...",
                     )
                     rc_inst, _ = await self._run_subprocess(
-                        [npm_bin, "install", "--no-audit", "--no-fund"],
+                        [npm_bin, "install", "--no-package-lock", "--no-audit", "--no-fund"],
                         cwd=web_dir,
                         step="npm_build",
                         stream_lines=True,
