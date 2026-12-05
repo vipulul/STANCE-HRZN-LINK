@@ -122,3 +122,51 @@ export interface StateSnapshot {
   logs?: WsLogEntry[]
   preview_data_url?: string
 }
+
+export type UpdatePhase =
+  | 'idle'
+  | 'fetching'
+  | 'pulling'
+  | 'pip_install'
+  | 'npm_build'
+  | 'restarting'
+  | 'up_to_date'
+  | 'error'
+
+export interface UpdateLogEntry {
+  ts: string
+  step: string
+  message: string
+  level: string
+}
+
+export interface IncomingCommitInfo {
+  hash: string
+  message: string
+}
+
+export interface SystemUpdateStatus {
+  boot_id: string
+  git_available: boolean
+  branch: string | null
+  current_commit: string | null
+  current_commit_full: string | null
+  current_message: string | null
+  current_committed_at: string | null
+  remote_commit: string | null
+  remote_commit_full: string | null
+  remote_message: string | null
+  remote_committed_at: string | null
+  update_available: boolean
+  behind_count: number
+  ahead_count: number
+  incoming_commits: IncomingCommitInfo[]
+  changed_files: string[]
+  dirty: boolean
+  dirty_files: string[]
+  checked_at: string | null
+  updating: boolean
+  phase: UpdatePhase
+  logs: UpdateLogEntry[]
+  error: string | null
+}

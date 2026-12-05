@@ -1,6 +1,7 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useHrznState } from '../composables/useHrznState'
+import type { SystemUpdateStatus, UpdateLogEntry } from '../types/hrzn'
 
 const {
   config,
@@ -14,10 +15,319 @@ const {
   sendFlapMove,
   sendBrightness,
   clearClientLogs,
+  flashStatus,
 } = useHrznState()
 
 const showMirroredThumb = ref(false)
 const pauseLogs = ref(false)
+
+const updateStatus = ref<SystemUpdateStatus | null>(null)
+const checkingUpdates = ref(false)
+const startingUpdate = ref(false)
+const confirmingUpdate = ref(false)
+const waitingForRestart = ref(false)
+const preUpdateBootId = ref<string | null>(null)
+const clientUpdateLogs = ref<UpdateLogEntry[]>([])
+const updateLogContainer = ref<HTMLElement | null>(null)
+
+let updatePollTimer: number | null = null
+let restartPollTimer: number | null = null
+let reloadTimer: number | null = null
+let updatePollInFlight = false
+let restartPollInFlight = false
+let sawHealthDisconnect = false
+
+const isUpdateBusy = computed(
+  () => Boolean(updateStatus.value?.updating) || startingUpdate.value || waitingForRestart.value,
+)
+
+const canPullAndRestart = computed(
+  () =>
+    Boolean(updateStatus.value?.git_available) &&
+    Boolean(updateStatus.value?.update_available) &&
+    !isUpdateBusy.value &&
+    !checkingUpdates.value,
+)
+
+const combinedUpdateLogs = computed<UpdateLogEntry[]>(() => [
+  ...(updateStatus.value?.logs ?? []),
+  ...clientUpdateLogs.value,
+])
+
+const hasPipChanges = computed(() =>
+  (updateStatus.value?.changed_files ?? []).some(
+    (f) => f === 'server/requirements.txt' || f === 'requirements.txt',
+  ),
+)
+
+const hasWebChanges = computed(() =>
+  (updateStatus.value?.changed_files ?? []).some(
+    (f) =>
+      f.startsWith('web/') ||
+      (f.startsWith('plugins/') && /\.(vue|ts|js|jsx|tsx|css)$/.test(f)),
+  ),
+)
+
+const updateBadge = computed(() => {
+  const status = updateStatus.value
+  if (waitingForRestart.value || status?.phase === 'restarting') {
+    return {
+      label: 'RESTARTING',
+      cls: 'border-amber-400/50 bg-amber-500/20 text-amber-200 animate-pulse',
+    }
+  }
+  if (status?.updating || startingUpdate.value) {
+    return {
+      label: 'UPDATING',
+      cls: 'border-cyan-400/50 bg-cyan-500/20 text-cyan-200 animate-pulse',
+    }
+  }
+  if (!status) {
+    return {
+      label: 'LOADING',
+      cls: 'border-slate-700 bg-slate-800 text-slate-300',
+    }
+  }
+  if (status.phase === 'error' || status.error) {
+    return {
+      label: 'ERROR',
+      cls: 'border-rose-500/50 bg-rose-500/20 text-rose-200',
+    }
+  }
+  if (!status.git_available) {
+    return {
+      label: 'NO GIT',
+      cls: 'border-amber-500/40 bg-amber-500/15 text-amber-300',
+    }
+  }
+  if (status.update_available) {
+    const count = status.behind_count
+    return {
+      label: `${count} UPDATE${count === 1 ? '' : 'S'} AVAILABLE`,
+      cls: 'border-emerald-400/60 bg-emerald-500/20 text-emerald-200',
+    }
+  }
+  if (status.checked_at) {
+    return {
+      label: 'UP TO DATE',
+      cls: 'border-emerald-500/35 bg-emerald-500/10 text-emerald-300',
+    }
+  }
+  return {
+    label: 'LOCAL',
+    cls: 'border-slate-700 bg-slate-800 text-slate-300',
+  }
+})
+
+function appendClientUpdateLog(step: string, message: string, level = 'info') {
+  clientUpdateLogs.value = [
+    ...clientUpdateLogs.value,
+    {
+      ts: new Date().toISOString(),
+      step,
+      message,
+      level,
+    },
+  ]
+}
+
+function stopUpdateTimers() {
+  if (updatePollTimer !== null) {
+    window.clearInterval(updatePollTimer)
+    updatePollTimer = null
+  }
+  if (restartPollTimer !== null) {
+    window.clearInterval(restartPollTimer)
+    restartPollTimer = null
+  }
+  if (reloadTimer !== null) {
+    window.clearTimeout(reloadTimer)
+    reloadTimer = null
+  }
+}
+
+function enterRestartWait(oldBootId: string | null) {
+  if (waitingForRestart.value) return
+  waitingForRestart.value = true
+  confirmingUpdate.value = false
+  sawHealthDisconnect = false
+  if (updatePollTimer !== null) {
+    window.clearInterval(updatePollTimer)
+    updatePollTimer = null
+  }
+  appendClientUpdateLog('restarting', 'Waiting for server container to restart...')
+
+  restartPollTimer = window.setInterval(async () => {
+    if (restartPollInFlight) return
+    restartPollInFlight = true
+    try {
+      const res = await fetch('/api/health', { cache: 'no-store' })
+      if (!res.ok) {
+        sawHealthDisconnect = true
+        return
+      }
+      const data = (await res.json()) as { boot_id?: string }
+      const newBootId = data.boot_id
+      const restarted =
+        (Boolean(oldBootId) && Boolean(newBootId) && newBootId !== oldBootId) ||
+        (!oldBootId && sawHealthDisconnect)
+      if (restarted) {
+        if (restartPollTimer !== null) {
+          window.clearInterval(restartPollTimer)
+          restartPollTimer = null
+        }
+        appendClientUpdateLog('restarting', 'Server back online! Reloading...')
+        flashStatus('Server restarted into new version')
+        reloadTimer = window.setTimeout(() => {
+          window.location.reload()
+        }, 600)
+      }
+    } catch {
+      sawHealthDisconnect = true
+    } finally {
+      restartPollInFlight = false
+    }
+  }, 1000)
+}
+
+function startUpdatePolling() {
+  if (updatePollTimer !== null) return
+  updatePollTimer = window.setInterval(async () => {
+    if (updatePollInFlight) return
+    updatePollInFlight = true
+    try {
+      const res = await fetch('/api/system/update/status?fetch=false', { cache: 'no-store' })
+      if (!res.ok) {
+        return
+      }
+      const data = (await res.json()) as SystemUpdateStatus
+      updateStatus.value = data
+      if (data.phase === 'restarting') {
+        enterRestartWait(preUpdateBootId.value ?? data.boot_id)
+      } else if (!data.updating) {
+        if (updatePollTimer !== null) {
+          window.clearInterval(updatePollTimer)
+          updatePollTimer = null
+        }
+        if (data.phase === 'up_to_date') {
+          flashStatus('Already up to date')
+        } else if (data.phase === 'error') {
+          flashStatus(data.error ?? 'System update failed')
+        }
+      }
+    } catch {
+      enterRestartWait(preUpdateBootId.value)
+    } finally {
+      updatePollInFlight = false
+    }
+  }, 600)
+}
+
+async function fetchUpdateStatus(fetchRemote = true) {
+  if (fetchRemote) {
+    checkingUpdates.value = true
+    confirmingUpdate.value = false
+  }
+  try {
+    const res = await fetch(
+      `/api/system/update/status?fetch=${fetchRemote ? 'true' : 'false'}`,
+      { cache: 'no-store' },
+    )
+    if (!res.ok) {
+      if (fetchRemote) {
+        flashStatus('Failed to check for updates')
+      }
+      return
+    }
+    const data = (await res.json()) as SystemUpdateStatus
+    updateStatus.value = data
+    if (!preUpdateBootId.value && data.boot_id) {
+      preUpdateBootId.value = data.boot_id
+    }
+    if (data.phase === 'restarting') {
+      enterRestartWait(preUpdateBootId.value ?? data.boot_id)
+    } else if (data.updating) {
+      startUpdatePolling()
+    } else if (fetchRemote) {
+      if (data.error) {
+        flashStatus(`Update check failed: ${data.error}`)
+      } else if (data.update_available) {
+        flashStatus(`${data.behind_count} incoming commit(s) found on origin/${data.branch}`)
+      } else {
+        flashStatus('System is up to date')
+      }
+    }
+  } catch {
+    if (fetchRemote) {
+      flashStatus('Network error checking for updates')
+    }
+  } finally {
+    if (fetchRemote) {
+      checkingUpdates.value = false
+    }
+  }
+}
+
+async function confirmAndApplyUpdate() {
+  confirmingUpdate.value = false
+  startingUpdate.value = true
+  waitingForRestart.value = false
+  clientUpdateLogs.value = []
+  preUpdateBootId.value = updateStatus.value?.boot_id ?? preUpdateBootId.value
+
+  try {
+    const res = await fetch('/api/system/update/apply', {
+      method: 'POST',
+      cache: 'no-store',
+    })
+    if (!res.ok) {
+      let detail = `Failed to start update (HTTP ${res.status})`
+      try {
+        const errBody = (await res.json()) as { detail?: string }
+        if (errBody.detail) detail = errBody.detail
+      } catch {
+        // Ignore JSON parse failure
+      }
+      appendClientUpdateLog('error', detail, 'error')
+      flashStatus(detail)
+      return
+    }
+    const data = (await res.json()) as SystemUpdateStatus
+    updateStatus.value = data
+    if (data.boot_id) {
+      preUpdateBootId.value = data.boot_id
+    }
+    flashStatus('Update started...')
+    if (data.phase === 'restarting') {
+      enterRestartWait(preUpdateBootId.value)
+    } else {
+      startUpdatePolling()
+    }
+  } catch {
+    appendClientUpdateLog('error', 'Network error starting update', 'error')
+    flashStatus('Network error starting update')
+  } finally {
+    startingUpdate.value = false
+  }
+}
+
+watch(
+  () => combinedUpdateLogs.value.length,
+  async () => {
+    await nextTick()
+    if (updateLogContainer.value) {
+      updateLogContainer.value.scrollTop = updateLogContainer.value.scrollHeight
+    }
+  },
+)
+
+onMounted(() => {
+  void fetchUpdateStatus(false)
+})
+
+onBeforeUnmount(() => {
+  stopUpdateTimers()
+})
 
 const estimatedPulseUs = computed(() => {
   const span = config.servo_open_us - config.servo_closed_us
@@ -114,6 +424,221 @@ function formatLogTime(iso: string): string {
           <span>ID: <span class="text-slate-200">{{ device.device_id ?? 'unpaired' }}</span></span>
           <span>FW: <span class="text-slate-200">{{ device.fw_version ?? '--' }}</span></span>
           <span>HW TFT: <span class="text-slate-200">{{ device.display_width }}×{{ device.display_height }}</span></span>
+        </div>
+      </div>
+
+      <!-- System & GitHub One-Click Updates -->
+      <div class="rounded-xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg">
+        <div class="mb-4 flex items-start justify-between gap-2">
+          <div>
+            <h2 class="font-mono text-sm font-semibold uppercase tracking-wider text-cyan-300">
+              System &amp; Updates
+            </h2>
+            <p class="text-xs text-slate-400">
+              GitHub fast-forward updater with automatic dependency &amp; container restart
+            </p>
+          </div>
+          <span
+            class="shrink-0 rounded border px-2 py-0.5 font-mono text-[10px] font-semibold uppercase"
+            :class="updateBadge.cls"
+          >
+            {{ updateBadge.label }}
+          </span>
+        </div>
+
+        <!-- Current Version Info -->
+        <div class="rounded-lg border border-slate-800 bg-slate-950/60 p-3 font-mono text-xs">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <span class="rounded border border-cyan-500/30 bg-cyan-500/10 px-2 py-0.5 text-[11px] text-cyan-200">
+                {{ updateStatus?.branch ?? '--' }}
+              </span>
+              <span class="rounded border border-slate-700 bg-slate-900 px-2 py-0.5 text-[11px] text-slate-200">
+                {{ updateStatus?.current_commit ?? '-------' }}
+              </span>
+              <span
+                v-if="updateStatus?.dirty"
+                class="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 text-[10px] text-amber-300"
+                :title="`Modified tracked files: ${updateStatus.dirty_files.join(', ')}`"
+              >
+                DIRTY ({{ updateStatus.dirty_files.length }})
+              </span>
+            </div>
+            <span v-if="updateStatus?.checked_at" class="text-[10px] text-slate-500">
+              Checked {{ formatLogTime(updateStatus.checked_at) }} UTC
+            </span>
+          </div>
+          <p class="mt-2 break-words text-[11px] text-slate-300">
+            {{ updateStatus?.current_message ?? 'Reading repository version...' }}
+          </p>
+        </div>
+
+        <!-- Incoming Update Highlight -->
+        <div
+          v-if="updateStatus?.update_available"
+          class="mt-3 rounded-lg border border-emerald-500/40 bg-emerald-500/10 p-3 font-mono text-xs"
+        >
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex items-center gap-2">
+              <span class="text-[10px] font-semibold uppercase tracking-wider text-emerald-300">
+                Incoming on origin/{{ updateStatus.branch }}
+              </span>
+              <span class="rounded border border-emerald-400/40 bg-emerald-500/20 px-1.5 py-0.5 text-[11px] text-emerald-200">
+                {{ updateStatus.remote_commit ?? '-------' }}
+              </span>
+            </div>
+            <span class="text-[11px] text-emerald-300">
+              +{{ updateStatus.behind_count }} commit{{ updateStatus.behind_count === 1 ? '' : 's' }}
+            </span>
+          </div>
+
+          <p class="mt-1.5 break-words text-[11px] text-emerald-100">
+            {{ updateStatus.remote_message }}
+          </p>
+
+          <div
+            v-if="updateStatus.incoming_commits.length > 1"
+            class="mt-2 max-h-24 space-y-1 overflow-y-auto border-t border-emerald-500/20 pt-2 text-[10px] text-emerald-200/80"
+          >
+            <div
+              v-for="commit in updateStatus.incoming_commits"
+              :key="commit.hash"
+              class="flex items-start gap-2"
+            >
+              <span class="shrink-0 text-emerald-300">{{ commit.hash }}</span>
+              <span class="truncate">{{ commit.message }}</span>
+            </div>
+          </div>
+
+          <div v-if="hasPipChanges || hasWebChanges" class="mt-2 flex flex-wrap gap-1.5 text-[10px]">
+            <span
+              v-if="hasPipChanges"
+              class="rounded border border-cyan-500/30 bg-cyan-500/15 px-1.5 py-0.5 text-cyan-200"
+            >
+              pip install
+            </span>
+            <span
+              v-if="hasWebChanges"
+              class="rounded border border-cyan-500/30 bg-cyan-500/15 px-1.5 py-0.5 text-cyan-200"
+            >
+              web/ rebuild
+            </span>
+          </div>
+        </div>
+
+        <!-- Error Banner -->
+        <div
+          v-if="updateStatus?.error"
+          class="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-200"
+        >
+          {{ updateStatus.error }}
+        </div>
+
+        <!-- Dirty Working Tree Warning -->
+        <div
+          v-if="updateStatus?.dirty && updateStatus?.update_available"
+          class="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 px-3 py-2 font-mono text-[11px] text-amber-200"
+        >
+          Local tracked changes detected ({{ updateStatus.dirty_files.join(', ') }}).
+          <code class="text-amber-100">git pull --ff-only</code> may abort if files conflict.
+        </div>
+
+        <!-- Action Buttons -->
+        <div class="mt-4 grid grid-cols-2 gap-3">
+          <button
+            type="button"
+            :disabled="checkingUpdates || isUpdateBusy"
+            class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:border-cyan-500/50 hover:text-cyan-200 disabled:opacity-50"
+            @click="fetchUpdateStatus(true)"
+          >
+            {{ checkingUpdates ? 'Checking...' : 'Check for Updates' }}
+          </button>
+
+          <button
+            type="button"
+            :disabled="!canPullAndRestart"
+            class="rounded-lg px-3 py-2 font-mono text-xs font-semibold transition disabled:opacity-40"
+            :class="
+              canPullAndRestart
+                ? 'bg-emerald-500 text-slate-950 hover:bg-emerald-400'
+                : 'border border-slate-700 bg-slate-950 text-slate-400'
+            "
+            @click="confirmingUpdate = true"
+          >
+            {{
+              waitingForRestart
+                ? 'Restarting...'
+                : isUpdateBusy
+                  ? 'Updating...'
+                  : 'Pull & Restart'
+            }}
+          </button>
+        </div>
+
+        <!-- Inline Confirmation Prompt -->
+        <div
+          v-if="confirmingUpdate"
+          class="mt-3 rounded-lg border border-amber-500/40 bg-amber-500/10 p-3 text-xs"
+        >
+          <p class="font-mono text-[11px] text-amber-200">
+            Pull {{ updateStatus?.behind_count ?? 1 }} commit(s) from
+            <code>origin/{{ updateStatus?.branch }}</code> and restart the STANCE-HRZN-LINK
+            container? Active WebSocket connections will briefly reconnect.
+          </p>
+          <div class="mt-2.5 flex justify-end gap-2 font-mono text-xs">
+            <button
+              type="button"
+              class="rounded-md border border-slate-700 bg-slate-950 px-3 py-1 text-slate-300 hover:border-slate-500"
+              @click="confirmingUpdate = false"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              class="rounded-md bg-emerald-500 px-3 py-1 font-semibold text-slate-950 hover:bg-emerald-400"
+              @click="confirmAndApplyUpdate"
+            >
+              Confirm Pull &amp; Restart
+            </button>
+          </div>
+        </div>
+
+        <!-- Live Step Log Output -->
+        <div v-if="combinedUpdateLogs.length > 0 || isUpdateBusy" class="mt-4">
+          <div class="mb-1.5 flex items-center justify-between font-mono text-[10px] uppercase tracking-wider text-slate-400">
+            <span>Update Step Log</span>
+            <span class="text-cyan-300">{{ waitingForRestart ? 'reconnecting' : updateStatus?.phase }}</span>
+          </div>
+          <div
+            ref="updateLogContainer"
+            class="h-44 overflow-y-auto rounded-lg border border-slate-800 bg-slate-950 p-2.5 font-mono text-[11px]"
+          >
+            <div
+              v-for="(entry, idx) in combinedUpdateLogs"
+              :key="`${entry.ts}-${idx}`"
+              class="flex items-start gap-2 border-b border-slate-900/80 py-1 last:border-b-0"
+            >
+              <span class="shrink-0 text-slate-500">{{ formatLogTime(entry.ts) }}</span>
+              <span
+                class="shrink-0 rounded px-1.5 py-0.2 text-[10px] uppercase"
+                :class="
+                  entry.level === 'error'
+                    ? 'bg-rose-500/20 text-rose-300'
+                    : entry.level === 'warn'
+                      ? 'bg-amber-500/20 text-amber-300'
+                      : 'bg-cyan-500/15 text-cyan-300'
+                "
+              >
+                {{ entry.step }}
+              </span>
+              <span
+                class="break-all"
+                :class="entry.level === 'error' ? 'text-rose-200' : 'text-slate-300'"
+              >
+                {{ entry.message }}
+              </span>
+            </div>
+          </div>
         </div>
       </div>
 

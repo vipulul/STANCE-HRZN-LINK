@@ -796,17 +796,24 @@ class BambuPluginProvider(HudPluginProvider):
                     if "temp" not in item or item["temp"] is None:
                         continue
                     cur, tgt = _unpack_bambu_temp(item["temp"])
-                    if ext_id == 0:
+                    if self._extruder_info_seen:
+                        # Dual-nozzle Bambu (e.g. H2D): id 1 is primary (N1), id 0 is aux (N2).
+                        if ext_id == 1:
+                            if cur is not None:
+                                self._telemetry["nozzle_temper"] = cur
+                            if tgt is not None:
+                                self._telemetry["nozzle_target_temper"] = tgt
+                        elif ext_id == 0:
+                            self._telemetry["has_second_nozzle"] = True
+                            if cur is not None:
+                                self._telemetry["nozzle2_temper"] = cur
+                            if tgt is not None:
+                                self._telemetry["nozzle2_target_temper"] = tgt
+                    elif ext_id == 0:
                         if cur is not None:
                             self._telemetry["nozzle_temper"] = cur
                         if tgt is not None:
                             self._telemetry["nozzle_target_temper"] = tgt
-                    elif ext_id == 1:
-                        self._telemetry["has_second_nozzle"] = True
-                        if cur is not None:
-                            self._telemetry["nozzle2_temper"] = cur
-                        if tgt is not None:
-                            self._telemetry["nozzle2_target_temper"] = tgt
 
             ctc_obj = (
                 device_obj.get("ctc")

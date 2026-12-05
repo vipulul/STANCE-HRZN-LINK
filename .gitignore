@@ -33,9 +33,7 @@ npm-debug.log*
 pnpm-debug.log*
 
 # Docker / Runtime Data
-data/*.db
-data/*.sqlite
-data/*.json
+data/
 
 # OS & Editor Artifacts
 .DS_Store

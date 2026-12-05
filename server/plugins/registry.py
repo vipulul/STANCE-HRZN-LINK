@@ -6,6 +6,7 @@ import importlib
 import importlib.util
 import json
 import os
+import shutil
 import sys
 from pathlib import Path
 from typing import Any, Optional
@@ -15,6 +16,9 @@ from fastapi import FastAPI
 from server.plugins.base import HudPluginProvider, ManifestPluginProvider, PluginDynamicMode
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
+BUILTIN_PLUGINS_SEED_DIR = Path(
+    os.getenv("HRZN_BUILTIN_PLUGINS_DIR", "/opt/hrzn-builtin-plugins")
+)
 
 
 def resolve_plugins_dir(plugins_dir: Optional[Path] = None) -> Path:
@@ -58,9 +62,26 @@ def _load_provider_from_file(provider_path: Path, plugin_key: str) -> Optional[H
     return None
 
 
+def _seed_builtin_plugins(root: Path) -> None:
+    """Seed missing built-in plugins into a fresh bind-mounted plugins directory."""
+    if not BUILTIN_PLUGINS_SEED_DIR.is_dir():
+        return
+    try:
+        root.mkdir(parents=True, exist_ok=True)
+        for src_dir in BUILTIN_PLUGINS_SEED_DIR.iterdir():
+            if not src_dir.is_dir() or src_dir.name.startswith("."):
+                continue
+            dest_dir = root / src_dir.name
+            if not dest_dir.exists():
+                shutil.copytree(src_dir, dest_dir)
+    except Exception as exc:
+        print(f"[PLUGINS] Failed seeding built-in plugins into {root}: {exc}")
+
+
 def discover_plugins(plugins_dir: Optional[Path] = None) -> dict[str, HudPluginProvider]:
     """Scan `<REPO_ROOT>/plugins/*/plugin.json` and instantiate providers."""
     root = resolve_plugins_dir(plugins_dir)
+    _seed_builtin_plugins(root)
     if not root.is_dir():
         return {}
 

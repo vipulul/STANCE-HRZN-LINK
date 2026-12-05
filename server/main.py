@@ -31,6 +31,7 @@ from server.plugins import (
     resolve_plugin_file,
 )
 from server.renderer import HUD_HEIGHT, HUD_WIDTH, HudRenderer, PlaywrightHudCapture
+from server.updater import UpdateManager
 
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
@@ -314,6 +315,15 @@ class LinkState:
 
 
 state = LinkState()
+updater = UpdateManager(
+    repo_root=REPO_ROOT,
+    on_log=lambda step, msg, lvl: state.add_log(
+        "updater",
+        step,
+        msg,
+        level="error" if lvl == "error" else ("warn" if lvl == "warn" else "info"),
+    ),
+)
 
 
 async def frame_stream_loop() -> None:
@@ -382,6 +392,7 @@ async def health_check() -> dict[str, Any]:
         "status": "ok",
         "service": "stance-hrzn-link",
         "hw_target": "HRZN-01",
+        "boot_id": updater.boot_id,
         "device_connected": state.device_status.connected,
         "renderer_mode": "playwright" if state.playwright_capture.is_ready else "pillow-fallback",
     }
@@ -454,6 +465,16 @@ async def get_preview_png() -> Response:
         media_type="image/png",
         headers={"Cache-Control": "no-store"},
     )
+
+
+@app.get("/api/system/update/status")
+async def get_system_update_status(fetch: bool = True) -> dict[str, Any]:
+    return await updater.get_status(fetch=fetch)
+
+
+@app.post("/api/system/update/apply")
+async def apply_system_update() -> dict[str, Any]:
+    return await updater.start_update()
 
 
 # ----------------------------------------------------------------------------
