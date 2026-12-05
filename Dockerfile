@@ -1,3 +1,5 @@
+ARG BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
+
 # Stage 1: Build Vue 3 + Vite + Tailwind frontend (Debian Bookworm glibc matches runtime stage)
 FROM node:22-bookworm-slim AS web-builder
 ARG BUILDKIT_CONTEXT_KEEP_GIT_DIR=1
@@ -24,7 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HRZN_DATA_DIR=/app/data
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates tzdata \
+    && apt-get install -y --no-install-recommends git ca-certificates tzdata libatomic1 libstdc++6 \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=web-builder /usr/local/bin/node /usr/local/bin/node
@@ -38,7 +40,8 @@ RUN git config --system --add safe.directory /app \
 
 COPY server/requirements.txt ./server/requirements.txt
 RUN pip install --no-cache-dir -r server/requirements.txt \
-    && playwright install --with-deps chromium
+    && playwright install --with-deps chromium \
+    && rm -rf /var/lib/apt/lists/*
 
 COPY . .
 RUN mkdir -p /opt/hrzn-builtin-plugins && cp -a ./plugins/. /opt/hrzn-builtin-plugins/
@@ -54,7 +57,9 @@ RUN if [ ! -d .git ]; then \
       if [ "$(git rev-parse --abbrev-ref HEAD)" = "HEAD" ]; then \
         git checkout -B "${GIT_BRANCH}"; \
       fi; \
-    fi
+    fi \
+    && git update-ref "refs/remotes/origin/${GIT_BRANCH}" HEAD \
+    && (git branch --set-upstream-to="origin/${GIT_BRANCH}" "${GIT_BRANCH}" || true)
 
 COPY --from=web-builder /build/web/node_modules ./web/node_modules
 COPY --from=web-builder /build/web/dist ./web/dist
