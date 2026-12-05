@@ -20,6 +20,7 @@ from server.config_store import (
     ConfigStore,
     DeviceStatus,
     FlapCommand,
+    HrznConfig,
     HrznConfigPatch,
 )
 from server.layout_engine import LayoutEngine, LayoutEvaluationResult
@@ -39,6 +40,11 @@ WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
 MAX_WS_LOG_ENTRIES = 100
 _SAFE_DATA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
 _MAX_BACKUP_FILE_BYTES = 1_048_576
+
+
+def _is_flap_closed(cfg: HrznConfig) -> bool:
+    """Return True when the configured flap state or target angle is closed (0%)."""
+    return cfg.flap_state == "closed" or cfg.target_angle_pct <= 0
 
 
 class LinkState:
@@ -66,10 +72,111 @@ class LinkState:
             tuple(self.latest_layout.slots),
             self.latest_layout.reason,
         )
+        self.display_blanked: bool = bool(
+            self.store.config.autoOffWhenFlapClosed and _is_flap_closed(self.store.config)
+        )
+        self.flap_transitioning: bool = False
+        self._close_blank_task: Optional[asyncio.Task[None]] = None
+        self._stream_wake_event: Optional[asyncio.Event] = None
         self._lock = asyncio.Lock()
         self._ws_send_lock = asyncio.Lock()
         self.add_log("system", "server_init", "HRZN-LINK coordinator initialized")
         self.refresh_preview_cache()
+
+    def _get_stream_wake_event(self) -> asyncio.Event:
+        if self._stream_wake_event is None:
+            self._stream_wake_event = asyncio.Event()
+        return self._stream_wake_event
+
+    def wake_stream_loop(self) -> None:
+        """Wake `frame_stream_loop` immediately so opening renders without delay."""
+        if self._stream_wake_event is not None:
+            self._stream_wake_event.set()
+
+    def should_suppress_brightness(self) -> bool:
+        """Return True when backlight changes should stay deferred because flap is closed."""
+        return self.display_blanked or (
+            self.store.config.autoOffWhenFlapClosed and _is_flap_closed(self.store.config)
+        )
+
+    def is_rendering_paused(self) -> bool:
+        """Return True while display is auto-blanked and flap remains closed."""
+        return (
+            self.display_blanked
+            and self.store.config.autoOffWhenFlapClosed
+            and _is_flap_closed(self.store.config)
+        )
+
+    def cancel_pending_close_blank(self) -> None:
+        """Cancel any pending post-sweep auto-blank timer."""
+        if self._close_blank_task is not None:
+            self._close_blank_task.cancel()
+            self._close_blank_task = None
+        self.flap_transitioning = False
+
+    async def _enter_display_blank(self, reason: str = "flap_closed") -> None:
+        """Turn off TFT backlight (0) without overwriting saved target brightness."""
+        self.flap_transitioning = False
+        self.display_blanked = True
+        await self.send_device_json({"type": "set_brightness", "brightness": 0})
+        self.add_log(
+            "display",
+            "auto_blank_on",
+            f"reason={reason}; TFT backlight=0, frame streaming paused",
+        )
+        await self.broadcast_ui(include_preview=False)
+
+    async def _exit_display_blank(
+        self,
+        reason: str = "flap_opening",
+        send_brightness: bool = True,
+    ) -> None:
+        """Restore saved target brightness and resume HUD frame streaming."""
+        self.cancel_pending_close_blank()
+        was_blanked = self.display_blanked
+        self.display_blanked = False
+        self.renderer.reset_diff_state()
+        if send_brightness:
+            await self.send_device_json(
+                {"type": "set_brightness", "brightness": self.store.config.brightness}
+            )
+        if was_blanked:
+            self.add_log(
+                "display",
+                "auto_blank_off",
+                f"reason={reason}; restored brightness={self.store.config.brightness}/255, streaming resumed",
+            )
+        self.wake_stream_loop()
+
+    def _schedule_close_blank(self, duration_ms: Optional[int] = None) -> None:
+        """Schedule display blanking once the servo finishes its closing sweep."""
+        self.cancel_pending_close_blank()
+        sweep_ms = (
+            duration_ms
+            if (duration_ms is not None and duration_ms > 0)
+            else self.store.config.sweep_duration_ms
+        )
+        delay_ms = sweep_ms + 100
+        self.flap_transitioning = True
+        self.add_log(
+            "display",
+            "auto_blank_pending",
+            f"Flap closing; blanking display in {delay_ms}ms",
+        )
+        self._close_blank_task = asyncio.create_task(
+            self._complete_close_blank_after(delay_ms / 1000.0)
+        )
+
+    async def _complete_close_blank_after(self, delay_s: float) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+        except asyncio.CancelledError:
+            return
+        self._close_blank_task = None
+        if self.store.config.autoOffWhenFlapClosed and _is_flap_closed(self.store.config):
+            await self._enter_display_blank(reason="flap_closed")
+        else:
+            self.flap_transitioning = False
 
     def add_log(
         self,
@@ -140,6 +247,8 @@ class LinkState:
             "plugins": get_plugin_manifests(),
             "plugin_reload_token": self.plugin_reload_token,
             "renderer_mode": "playwright" if self.playwright_capture.is_ready else "pillow-fallback",
+            "display_blanked": self.display_blanked,
+            "flap_transitioning": self.flap_transitioning,
             "logs": list(self.ws_logs),
         }
         if include_preview:
@@ -190,7 +299,7 @@ class LinkState:
             )
 
         patch = HrznConfigPatch(flap_state=cmd.state, target_angle_pct=target_pct)
-        self.store.update(patch)
+        updated = self.store.update(patch)
         self.refresh_layout()
 
         ws_cmd: dict[str, Any] = {
@@ -201,17 +310,35 @@ class LinkState:
         if cmd.duration_ms is not None and cmd.duration_ms > 0:
             ws_cmd["duration_ms"] = cmd.duration_ms
 
+        closing = _is_flap_closed(updated)
+        if not closing:
+            if self.display_blanked or self.flap_transitioning:
+                await self._exit_display_blank(reason="flap_opening", send_brightness=True)
+            else:
+                self.wake_stream_loop()
+
         self.add_log("ui", "flap_move", f"state={cmd.state} target={target_pct}%")
         await self.send_device_json(ws_cmd)
-        await self.broadcast_ui()
+
+        if closing and updated.autoOffWhenFlapClosed and not self.display_blanked:
+            self._schedule_close_blank(duration_ms=cmd.duration_ms)
+
+        await self.broadcast_ui(include_preview=not self.is_rendering_paused())
         return self.build_ui_snapshot(include_preview=False)
 
     async def apply_brightness(self, cmd: BrightnessCommand) -> dict[str, Any]:
         self.store.update(HrznConfigPatch(brightness=cmd.brightness))
         self.refresh_layout()
-        self.add_log("ui", "set_brightness", f"brightness={cmd.brightness}/255")
-        await self.send_device_json({"type": "set_brightness", "brightness": cmd.brightness})
-        await self.broadcast_ui()
+        if self.should_suppress_brightness():
+            self.add_log(
+                "ui",
+                "set_brightness",
+                f"saved target={cmd.brightness}/255 (deferred while flap closed)",
+            )
+        else:
+            self.add_log("ui", "set_brightness", f"brightness={cmd.brightness}/255")
+            await self.send_device_json({"type": "set_brightness", "brightness": cmd.brightness})
+        await self.broadcast_ui(include_preview=False)
         return self.build_ui_snapshot(include_preview=False)
 
     async def apply_config_patch(self, patch: HrznConfigPatch) -> dict[str, Any]:
@@ -227,15 +354,14 @@ class LinkState:
         ):
             await self.send_device_json(updated.to_servo_limits_payload())
 
-        if updated.brightness != prev.brightness:
-            await self.send_device_json(
-                {"type": "set_brightness", "brightness": updated.brightness}
-            )
-
+        brightness_already_sent = False
         if (
             updated.flap_state != prev.flap_state
             or updated.target_angle_pct != prev.target_angle_pct
         ):
+            if not _is_flap_closed(updated) and (self.display_blanked or self.flap_transitioning):
+                await self._exit_display_blank(reason="config_flap_open", send_brightness=True)
+                brightness_already_sent = True
             await self.send_device_json(
                 {
                     "type": "flap_move",
@@ -243,6 +369,24 @@ class LinkState:
                     "position_pct": updated.target_angle_pct,
                 }
             )
+            if _is_flap_closed(updated) and updated.autoOffWhenFlapClosed and not self.display_blanked:
+                self._schedule_close_blank()
+
+        if updated.autoOffWhenFlapClosed != prev.autoOffWhenFlapClosed:
+            if updated.autoOffWhenFlapClosed and _is_flap_closed(updated):
+                self.cancel_pending_close_blank()
+                await self._enter_display_blank(reason="auto_off_enabled")
+            elif not updated.autoOffWhenFlapClosed and (
+                self.display_blanked or self.flap_transitioning
+            ):
+                await self._exit_display_blank(reason="auto_off_disabled", send_brightness=True)
+                brightness_already_sent = True
+
+        if updated.brightness != prev.brightness and not brightness_already_sent:
+            if not self.should_suppress_brightness():
+                await self.send_device_json(
+                    {"type": "set_brightness", "brightness": updated.brightness}
+                )
 
         if (
             updated.mirror_vertical != prev.mirror_vertical
@@ -254,8 +398,10 @@ class LinkState:
 
         changed_keys = list(patch.model_dump(exclude_none=True).keys())
         self.add_log("ui", "update_config", f"updated {', '.join(changed_keys) or 'config'}")
-        await self.update_preview_frame()
-        await self.broadcast_ui()
+        paused = self.is_rendering_paused()
+        if not paused:
+            await self.update_preview_frame()
+        await self.broadcast_ui(include_preview=not paused)
         return self.build_ui_snapshot(include_preview=False)
 
     async def apply_plugin_settings(
@@ -331,14 +477,22 @@ updater = UpdateManager(
 
 async def frame_stream_loop() -> None:
     """Capture `/hud-render` via Playwright, flip in NumPy, and stream changed strips to HRZN-01."""
+    wake_event = state._get_stream_wake_event()
     while True:
+        if state.is_rendering_paused():
+            wake_event.clear()
+            if state.is_rendering_paused():
+                with suppress(asyncio.TimeoutError):
+                    await asyncio.wait_for(wake_event.wait(), timeout=1.0)
+            continue
+
         cfg = state.store.config
         interval = 1.0 / max(0.5, cfg.target_fps)
         try:
             unmirrored = await state.update_preview_frame()
 
             ws = state.device_ws
-            if ws is not None:
+            if ws is not None and not state.is_rendering_paused():
                 packets = state.renderer.build_frame_packets(
                     unmirrored=unmirrored,
                     seq=state.frame_seq,
@@ -362,7 +516,10 @@ async def frame_stream_loop() -> None:
         except Exception as exc:
             print(f"[STREAM] Frame loop error: {exc}")
 
-        await asyncio.sleep(interval)
+        wake_event.clear()
+        if not state.is_rendering_paused():
+            with suppress(asyncio.TimeoutError):
+                await asyncio.wait_for(wake_event.wait(), timeout=interval)
 
 
 @asynccontextmanager
@@ -371,6 +528,7 @@ async def lifespan(_: FastAPI):
     try:
         yield
     finally:
+        state.cancel_pending_close_blank()
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
@@ -397,6 +555,7 @@ async def health_check() -> dict[str, Any]:
         "hw_target": "HRZN-01",
         "boot_id": updater.boot_id,
         "device_connected": state.device_status.connected,
+        "display_blanked": state.display_blanked,
         "renderer_mode": "playwright" if state.playwright_capture.is_ready else "pillow-fallback",
     }
 
@@ -648,7 +807,23 @@ async def device_websocket(websocket: WebSocket) -> None:
                     f"{state.device_status.device_id or 'HRZN-01'} "
                     f"({state.device_status.display_width}x{state.device_status.display_height}) -> config_sync sent",
                 )
-                await state.broadcast_ui()
+                if state.store.config.autoOffWhenFlapClosed and _is_flap_closed(state.store.config):
+                    state.cancel_pending_close_blank()
+                    state.display_blanked = True
+                    async with state._ws_send_lock:
+                        await websocket.send_text(
+                            json.dumps({"type": "set_brightness", "brightness": 0})
+                        )
+                    state.add_log(
+                        "display",
+                        "auto_blank_on",
+                        "reason=device_hello_closed; TFT backlight=0, frame streaming paused",
+                    )
+                else:
+                    state.cancel_pending_close_blank()
+                    state.display_blanked = False
+                    state.wake_stream_loop()
+                await state.broadcast_ui(include_preview=not state.is_rendering_paused())
 
             elif msg_type == "telemetry_report":
                 state.device_status.uptime_s = int(msg.get("uptime_s", 0))
@@ -672,7 +847,17 @@ async def device_websocket(websocket: WebSocket) -> None:
                     f"flap={state.device_status.flap_position_pct}% "
                     f"fps={state.device_status.fps:.1f}",
                 )
-                await state.broadcast_ui(include_preview=False)
+                if (
+                    state.flap_transitioning
+                    and state.store.config.autoOffWhenFlapClosed
+                    and _is_flap_closed(state.store.config)
+                    and state.device_status.flap_position_pct == 0
+                    and not state.device_status.servo_attached
+                ):
+                    state.cancel_pending_close_blank()
+                    await state._enter_display_blank(reason="flap_settled_telemetry")
+                else:
+                    await state.broadcast_ui(include_preview=False)
     except WebSocketDisconnect:
         pass
     finally:

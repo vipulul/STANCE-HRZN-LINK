@@ -26,6 +26,8 @@ const statusMessage = ref<string | null>(null)
 const hasUnsavedConfig = ref(false)
 const previewDataUrl = ref<string>('/api/preview.png')
 const rendererMode = ref<'playwright' | 'pillow-fallback'>('pillow-fallback')
+const displayBlanked = ref(false)
+const flapTransitioning = ref(false)
 const plugins = ref<PluginManifest[]>([])
 const serverLogs = ref<WsLogEntry[]>([])
 const clientLogs = ref<WsLogEntry[]>([])
@@ -38,6 +40,7 @@ const config = reactive<HrznConfig>({
   brightness: 200,
   flap_state: 'open',
   target_angle_pct: 100,
+  autoOffWhenFlapClosed: true,
   mirror_vertical: true,
   frame_format: 'RGB565',
   target_fps: 2.5,
@@ -127,6 +130,9 @@ function applySnapshot(snapshot: StateSnapshot, forceConfigSync = false) {
     } else {
       config.flap_state = snapshot.config.flap_state
       config.target_angle_pct = snapshot.config.target_angle_pct
+      if (typeof snapshot.config.autoOffWhenFlapClosed === 'boolean') {
+        config.autoOffWhenFlapClosed = snapshot.config.autoOffWhenFlapClosed
+      }
       config.brightness = snapshot.config.brightness
       config.layout_mode = snapshot.config.layout_mode
       config.manual_layout = snapshot.config.manual_layout
@@ -147,6 +153,12 @@ function applySnapshot(snapshot: StateSnapshot, forceConfigSync = false) {
   }
   if (snapshot.renderer_mode) {
     rendererMode.value = snapshot.renderer_mode
+  }
+  if (snapshot.display_blanked !== undefined) {
+    displayBlanked.value = Boolean(snapshot.display_blanked)
+  }
+  if (snapshot.flap_transitioning !== undefined) {
+    flapTransitioning.value = Boolean(snapshot.flap_transitioning)
   }
   if (snapshot.logs) {
     serverLogs.value = snapshot.logs
@@ -270,6 +282,7 @@ async function saveHardwareConfig() {
       sweep_duration_ms: config.sweep_duration_ms,
       settle_detach_ms: config.settle_detach_ms,
       brightness: config.brightness,
+      autoOffWhenFlapClosed: config.autoOffWhenFlapClosed,
       mirror_vertical: config.mirror_vertical,
       frame_format: config.frame_format,
       target_fps: config.target_fps,
@@ -406,11 +419,26 @@ async function sendBrightness(brightness: number) {
     if (res.ok) {
       const data = (await res.json()) as StateSnapshot
       applySnapshot(data)
-      flashStatus(`Brightness set to ${brightness}/255`)
+      const deferred =
+        config.autoOffWhenFlapClosed &&
+        (config.flap_state === 'closed' || config.target_angle_pct <= 0)
+      flashStatus(
+        deferred
+          ? `Target brightness saved (${brightness}/255 — applies when flap opens)`
+          : `Brightness set to ${brightness}/255`,
+      )
     }
   } catch {
     flashStatus('Failed to update brightness')
   }
+}
+
+async function setAutoOffWhenFlapClosed(enabled: boolean) {
+  config.autoOffWhenFlapClosed = enabled
+  await updateConfigPatch(
+    { autoOffWhenFlapClosed: enabled },
+    enabled ? 'Auto-off when flap closed enabled' : 'Auto-off when flap closed disabled',
+  )
 }
 
 async function setLayoutMode(mode: LayoutMode) {
@@ -468,6 +496,8 @@ export function useHrznState() {
     hasUnsavedConfig,
     previewDataUrl,
     rendererMode,
+    displayBlanked,
+    flapTransitioning,
     plugins,
     serverLogs,
     clientLogs,
@@ -485,6 +515,7 @@ export function useHrznState() {
     triggerPluginReload,
     sendFlapMove,
     sendBrightness,
+    setAutoOffWhenFlapClosed,
     setLayoutMode,
     setManualLayout,
     assignSlot,

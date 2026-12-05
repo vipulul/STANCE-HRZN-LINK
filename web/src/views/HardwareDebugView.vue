@@ -10,10 +10,13 @@ const {
   hasUnsavedConfig,
   previewDataUrl,
   rendererMode,
+  displayBlanked,
+  flapTransitioning,
   combinedLogs,
   saveHardwareConfig,
   sendFlapMove,
   sendBrightness,
+  setAutoOffWhenFlapClosed,
   clearClientLogs,
   flashStatus,
 } = useHrznState()
@@ -514,6 +517,9 @@ function formatLogTime(iso: string): string {
                 :class="rendererMode === 'playwright' ? 'text-emerald-300' : 'text-amber-300'"
               >
                 {{ rendererMode === 'playwright' ? 'Playwright Chromium' : 'Pillow Fallback' }}
+              </span>
+              <span v-if="displayBlanked" class="ml-1.5 font-mono text-amber-300">
+                · Paused (Flap Closed)
               </span>
             </p>
           </div>
@@ -1038,6 +1044,55 @@ function formatLogTime(iso: string): string {
             @change="sendFlapMove('custom', config.target_angle_pct)"
           />
         </div>
+
+        <!-- Auto-Off Display When Flap Is Closed Toggle -->
+        <div class="mt-5 flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-slate-950/60 px-3.5 py-3">
+          <div class="min-w-0">
+            <div class="flex flex-wrap items-center gap-2">
+              <span class="text-xs font-medium text-slate-200">
+                Auto-Off Screen When Flap Closed
+              </span>
+              <span
+                v-if="flapTransitioning"
+                class="rounded border border-cyan-500/40 bg-cyan-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-cyan-200"
+              >
+                CLOSING · BLANKING SOON
+              </span>
+              <span
+                v-else-if="displayBlanked"
+                class="rounded border border-amber-500/40 bg-amber-500/15 px-1.5 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200"
+              >
+                SCREEN AUTO-BLANKED · STREAM PAUSED
+              </span>
+            </div>
+            <p class="mt-0.5 text-[11px] text-slate-400">
+              Blanks TFT backlight (0) &amp; pauses streaming once flap closes; restores target brightness on open
+            </p>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="config.autoOffWhenFlapClosed"
+            :disabled="saving"
+            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-500/50 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="
+              config.autoOffWhenFlapClosed
+                ? 'border-cyan-400/60 bg-cyan-500/30'
+                : 'border-slate-700 bg-slate-800'
+            "
+            @click="setAutoOffWhenFlapClosed(!config.autoOffWhenFlapClosed)"
+          >
+            <span
+              class="inline-block h-4 w-4 transform rounded-full transition-transform"
+              :class="
+                config.autoOffWhenFlapClosed
+                  ? 'translate-x-6 bg-cyan-300'
+                  : 'translate-x-1 bg-slate-400'
+              "
+            />
+          </button>
+        </div>
       </div>
 
       <!-- Servo Pulse Endpoint Calibration Card -->
@@ -1150,9 +1205,17 @@ function formatLogTime(iso: string): string {
               Adjust combiner display luminance for ambient desk lighting
             </p>
           </div>
-          <span class="font-mono text-sm font-semibold text-cyan-300">
-            {{ config.brightness }} / 255 ({{ brightnessPct }}%)
-          </span>
+          <div class="flex flex-wrap items-center justify-end gap-2">
+            <span
+              v-if="displayBlanked"
+              class="rounded border border-amber-500/40 bg-amber-500/15 px-2 py-0.5 font-mono text-[10px] font-semibold uppercase text-amber-200"
+            >
+              AUTO-BLANKED (0) · TARGET SAVED
+            </span>
+            <span class="font-mono text-sm font-semibold text-cyan-300">
+              {{ config.brightness }} / 255 ({{ brightnessPct }}%)
+            </span>
+          </div>
         </div>
 
         <input

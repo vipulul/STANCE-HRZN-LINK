@@ -28,6 +28,7 @@ export interface HrznConfig {
   brightness: number
   flap_state: FlapState
   target_angle_pct: number
+  autoOffWhenFlapClosed: boolean
   mirror_vertical: boolean
   frame_format: FrameFormat
   target_fps: number
@@ -119,6 +120,8 @@ export interface StateSnapshot {
   plugins?: PluginManifest[]
   plugin_reload_token?: number
   renderer_mode?: 'playwright' | 'pillow-fallback'
+  display_blanked?: boolean
+  flap_transitioning?: boolean
   logs?: WsLogEntry[]
   preview_data_url?: string
 }

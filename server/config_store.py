@@ -7,7 +7,7 @@ import os
 from pathlib import Path
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AliasChoices, BaseModel, Field, field_validator
 
 from server.plugins.registry import get_default_plugin_configs, merge_plugin_configs
 
@@ -56,6 +56,10 @@ class HrznConfig(BaseModel):
     brightness: int = Field(default=200, ge=0, le=255)
     flap_state: Literal["open", "closed", "custom"] = "open"
     target_angle_pct: int = Field(default=100, ge=0, le=100)
+    autoOffWhenFlapClosed: bool = Field(
+        default=True,
+        validation_alias=AliasChoices("autoOffWhenFlapClosed", "auto_off_when_flap_closed"),
+    )
     mirror_vertical: bool = True
     frame_format: Literal["RGB565", "JPEG"] = "RGB565"
     target_fps: float = Field(default=2.5, ge=0.5, le=15.0)
@@ -120,6 +124,10 @@ class HrznConfigPatch(BaseModel):
     brightness: Optional[int] = Field(default=None, ge=0, le=255)
     flap_state: Optional[Literal["open", "closed", "custom"]] = None
     target_angle_pct: Optional[int] = Field(default=None, ge=0, le=100)
+    autoOffWhenFlapClosed: Optional[bool] = Field(
+        default=None,
+        validation_alias=AliasChoices("autoOffWhenFlapClosed", "auto_off_when_flap_closed"),
+    )
     mirror_vertical: Optional[bool] = None
     frame_format: Optional[Literal["RGB565", "JPEG"]] = None
     target_fps: Optional[float] = Field(default=None, ge=0.5, le=15.0)
