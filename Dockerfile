@@ -26,7 +26,7 @@ ENV PYTHONDONTWRITEBYTECODE=1 \
     HRZN_DATA_DIR=/app/data
 
 RUN apt-get update \
-    && apt-get install -y --no-install-recommends git ca-certificates tzdata libatomic1 libstdc++6 \
+    && apt-get install -y --no-install-recommends git ca-certificates tzdata libatomic1 libstdc++6 fonts-jetbrains-mono \
     && rm -rf /var/lib/apt/lists/*
 
 COPY --from=web-builder /usr/local/bin/node /usr/local/bin/node

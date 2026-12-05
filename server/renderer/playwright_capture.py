@@ -190,6 +190,9 @@ class PlaywrightHudCapture:
                             if (typeof window.__HRZN_APPLY_STATE__ === 'function') {
                                 await window.__HRZN_APPLY_STATE__(payload);
                             }
+                            if (document.fonts && document.fonts.ready) {
+                                await document.fonts.ready;
+                            }
                             return new Promise((resolve) =>
                                 requestAnimationFrame(() => requestAnimationFrame(resolve))
                             );
