@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, nextTick, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { useHrznState } from '../composables/useHrznState'
-import type { SystemUpdateStatus, UpdateLogEntry } from '../types/hrzn'
+import type { StateSnapshot, SystemUpdateStatus, UpdateLogEntry } from '../types/hrzn'
 
 const {
   config,
@@ -29,6 +29,10 @@ const waitingForRestart = ref(false)
 const preUpdateBootId = ref<string | null>(null)
 const clientUpdateLogs = ref<UpdateLogEntry[]>([])
 const updateLogContainer = ref<HTMLElement | null>(null)
+const backupFileInput = ref<HTMLInputElement | null>(null)
+const importingBackup = ref(false)
+const exportingBackup = ref(false)
+const backupStatusMsg = ref<{ text: string; isError: boolean } | null>(null)
 
 let updatePollTimer: number | null = null
 let restartPollTimer: number | null = null
@@ -308,6 +312,139 @@ async function confirmAndApplyUpdate() {
     flashStatus('Network error starting update')
   } finally {
     startingUpdate.value = false
+  }
+}
+
+async function exportSystemBackup() {
+  exportingBackup.value = true
+  backupStatusMsg.value = null
+  try {
+    const res = await fetch('/api/system/backup/export', { cache: 'no-store' })
+    if (!res.ok) {
+      throw new Error(`Export failed (HTTP ${res.status})`)
+    }
+    const blob = await res.blob()
+    const disposition = res.headers.get('content-disposition') ?? ''
+    const match = /filename="?([^";\n]+)"?/i.exec(disposition)
+    const filename = match?.[1]?.trim() || 'stance-hrzn-backup.json'
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.appendChild(link)
+    link.click()
+    link.remove()
+    URL.revokeObjectURL(url)
+    backupStatusMsg.value = { text: `Downloaded ${filename}`, isError: false }
+    flashStatus('Backup downloaded')
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to export backup'
+    backupStatusMsg.value = { text: msg, isError: true }
+    flashStatus(msg)
+  } finally {
+    exportingBackup.value = false
+  }
+}
+
+function triggerBackupFileSelect() {
+  backupFileInput.value?.click()
+}
+
+async function handleBackupFileSelect(event: Event) {
+  const input = event.target as HTMLInputElement | null
+  const files = input?.files
+  if (!files || files.length === 0) return
+
+  importingBackup.value = true
+  backupStatusMsg.value = null
+
+  try {
+    let bundleConfig: Record<string, unknown> | null = null
+    const extraFiles: Record<string, unknown> = {}
+
+    for (const file of Array.from(files)) {
+      const text = await file.text()
+      const parsed = JSON.parse(text) as unknown
+      if (typeof parsed === 'object' && parsed !== null && !Array.isArray(parsed)) {
+        const obj = parsed as Record<string, unknown>
+        if (
+          obj.schema === 'stance-hrzn-backup-v1' ||
+          (('config' in obj || 'extra_data_files' in obj) && !('servo_closed_us' in obj))
+        ) {
+          if (obj.config && typeof obj.config === 'object' && !Array.isArray(obj.config)) {
+            bundleConfig = obj.config as Record<string, unknown>
+          }
+          if (
+            obj.extra_data_files &&
+            typeof obj.extra_data_files === 'object' &&
+            !Array.isArray(obj.extra_data_files)
+          ) {
+            Object.assign(extraFiles, obj.extra_data_files as Record<string, unknown>)
+          }
+        } else if (
+          file.name.toLowerCase() === 'config.json' ||
+          'servo_closed_us' in obj ||
+          'plugin_configs' in obj ||
+          'grid_slots' in obj
+        ) {
+          bundleConfig = obj
+        } else {
+          extraFiles[file.name] = obj
+        }
+      } else if (Array.isArray(parsed)) {
+        extraFiles[file.name] = parsed
+      } else {
+        throw new Error(`Unsupported JSON format in ${file.name}`)
+      }
+    }
+
+    const res = await fetch('/api/system/backup/import', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify({
+        schema: 'stance-hrzn-backup-v1',
+        config: bundleConfig,
+        extra_data_files: extraFiles,
+      }),
+    })
+
+    if (!res.ok) {
+      let detail = `Import failed (HTTP ${res.status})`
+      try {
+        const errBody = (await res.json()) as { detail?: string }
+        if (errBody.detail) detail = errBody.detail
+      } catch {
+        // Ignore JSON parse failure
+      }
+      throw new Error(detail)
+    }
+
+    const data = (await res.json()) as {
+      ok: boolean
+      config_restored: boolean
+      restored_files: string[]
+      state?: StateSnapshot
+    }
+    if (data.state && window.__HRZN_APPLY_STATE__) {
+      await window.__HRZN_APPLY_STATE__(data.state)
+    }
+
+    const restoredItems: string[] = []
+    if (data.config_restored) restoredItems.push('config.json')
+    if (Array.isArray(data.restored_files)) {
+      restoredItems.push(...data.restored_files)
+    }
+    const summary = restoredItems.length > 0 ? restoredItems.join(' + ') : 'backup'
+    backupStatusMsg.value = { text: `Restored ${summary}`, isError: false }
+    flashStatus(`Imported ${summary}`)
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : 'Failed to import backup'
+    backupStatusMsg.value = { text: msg, isError: true }
+    flashStatus(msg)
+  } finally {
+    importingBackup.value = false
+    if (input) input.value = ''
   }
 }
 
@@ -638,6 +775,61 @@ function formatLogTime(iso: string): string {
                 {{ entry.message }}
               </span>
             </div>
+          </div>
+        </div>
+
+        <!-- Configuration & Token Backup -->
+        <div class="mt-4 border-t border-slate-800/80 pt-4">
+          <div class="mb-2.5 flex items-center justify-between gap-2">
+            <div>
+              <h3 class="font-mono text-xs font-semibold uppercase tracking-wider text-slate-300">
+                Configuration &amp; Token Backup
+              </h3>
+              <p class="text-[11px] text-slate-400">
+                Export a full snapshot or import <code>data/config.json</code> + <code>spotify_tokens.json</code> directly
+              </p>
+            </div>
+          </div>
+
+          <input
+            ref="backupFileInput"
+            type="file"
+            accept=".json,application/json"
+            multiple
+            class="hidden"
+            @change="handleBackupFileSelect"
+          />
+
+          <div class="grid grid-cols-2 gap-3">
+            <button
+              type="button"
+              :disabled="exportingBackup || importingBackup || isUpdateBusy"
+              class="rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs font-semibold text-slate-200 transition hover:border-cyan-500/50 hover:text-cyan-200 disabled:opacity-50"
+              @click="exportSystemBackup"
+            >
+              {{ exportingBackup ? 'Exporting...' : '↓ Export Backup' }}
+            </button>
+
+            <button
+              type="button"
+              :disabled="importingBackup || exportingBackup || isUpdateBusy"
+              class="rounded-lg border border-cyan-500/40 bg-cyan-500/10 px-3 py-2 font-mono text-xs font-semibold text-cyan-200 transition hover:bg-cyan-500/20 disabled:opacity-50"
+              @click="triggerBackupFileSelect"
+            >
+              {{ importingBackup ? 'Importing...' : '↑ Import Config / Tokens' }}
+            </button>
+          </div>
+
+          <div
+            v-if="backupStatusMsg"
+            class="mt-2.5 rounded-lg border px-3 py-2 font-mono text-[11px]"
+            :class="
+              backupStatusMsg.isError
+                ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+                : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+            "
+          >
+            {{ backupStatusMsg.text }}
           </div>
         </div>
       </div>

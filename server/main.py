@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
@@ -36,6 +37,8 @@ from server.updater import UpdateManager
 REPO_ROOT = Path(__file__).resolve().parent.parent
 WEB_DIST_DIR = REPO_ROOT / "web" / "dist"
 MAX_WS_LOG_ENTRIES = 100
+_SAFE_DATA_FILENAME_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}\.json$")
+_MAX_BACKUP_FILE_BYTES = 1_048_576
 
 
 class LinkState:
@@ -475,6 +478,128 @@ async def get_system_update_status(fetch: bool = True) -> dict[str, Any]:
 @app.post("/api/system/update/apply")
 async def apply_system_update() -> dict[str, Any]:
     return await updater.start_update()
+
+
+@app.get("/api/system/backup/export")
+async def export_system_backup() -> Response:
+    """Export config.json and extra data JSON files (e.g. spotify_tokens.json) as one bundle."""
+    config_data = state.store.config.model_dump()
+    extra_data_files: dict[str, Any] = {}
+    data_dir = state.store.data_dir
+
+    if data_dir.is_dir():
+        for path in sorted(data_dir.iterdir(), key=lambda p: p.name):
+            if (
+                not path.is_file()
+                or path.name == "config.json"
+                or not _SAFE_DATA_FILENAME_RE.match(path.name)
+            ):
+                continue
+            try:
+                if path.stat().st_size > _MAX_BACKUP_FILE_BYTES:
+                    continue
+                parsed = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, ValueError):
+                continue
+            if isinstance(parsed, (dict, list)):
+                extra_data_files[path.name] = parsed
+
+    bundle = {
+        "schema": "stance-hrzn-backup-v1",
+        "exported_at": datetime.now(timezone.utc).isoformat(),
+        "config": config_data,
+        "extra_data_files": extra_data_files,
+    }
+    stamp = datetime.now(timezone.utc).strftime("%Y%m%d-%H%M%S")
+    return Response(
+        content=json.dumps(bundle, indent=2),
+        media_type="application/json",
+        headers={
+            "Cache-Control": "no-store",
+            "Content-Disposition": f'attachment; filename="stance-hrzn-backup-{stamp}.json"',
+        },
+    )
+
+
+@app.post("/api/system/backup/import")
+async def import_system_backup(payload: dict[str, Any] = Body(...)) -> dict[str, Any]:
+    """Import a backup bundle or raw config/token JSON payloads and reload plugins."""
+    is_bundle = (
+        payload.get("schema") == "stance-hrzn-backup-v1"
+        or "config" in payload
+        or "extra_data_files" in payload
+    )
+    if is_bundle:
+        raw_config = payload.get("config")
+        raw_extra = payload.get("extra_data_files")
+    else:
+        raw_config = payload
+        raw_extra = None
+
+    restored_files: list[str] = []
+    if raw_extra is not None:
+        if not isinstance(raw_extra, dict):
+            raise HTTPException(status_code=422, detail="extra_data_files must be a JSON object")
+        data_dir = state.store.data_dir.resolve()
+        data_dir.mkdir(parents=True, exist_ok=True)
+
+        for filename, content in raw_extra.items():
+            if (
+                not isinstance(filename, str)
+                or filename == "config.json"
+                or not _SAFE_DATA_FILENAME_RE.match(filename)
+                or not isinstance(content, (dict, list))
+            ):
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid backup file entry: {filename}",
+                )
+            target = (data_dir / filename).resolve()
+            if target.parent != data_dir:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Invalid backup filename path: {filename}",
+                )
+            serialized = json.dumps(content, indent=2)
+            if len(serialized.encode("utf-8")) > _MAX_BACKUP_FILE_BYTES:
+                raise HTTPException(
+                    status_code=400,
+                    detail=f"Backup file {filename} exceeds 1 MB limit",
+                )
+            tmp_path = target.with_suffix(".json.tmp")
+            tmp_path.write_text(serialized, encoding="utf-8")
+            tmp_path.replace(target)
+            restored_files.append(filename)
+
+    config_restored = False
+    if isinstance(raw_config, dict) and raw_config:
+        filtered_cfg = {k: v for k, v in raw_config.items() if k in HrznConfigPatch.model_fields}
+        if filtered_cfg:
+            patch = HrznConfigPatch.model_validate(filtered_cfg)
+            await state.apply_config_patch(patch)
+            config_restored = True
+
+    if not config_restored and not restored_files:
+        raise HTTPException(
+            status_code=400,
+            detail="Backup file contained no valid config or token data",
+        )
+
+    if restored_files:
+        await state.reload_all_plugins()
+
+    state.add_log(
+        "system",
+        "backup_import",
+        f"config={config_restored} files={','.join(restored_files) or 'none'}",
+    )
+    await state.broadcast_ui()
+    return {
+        "ok": True,
+        "config_restored": config_restored,
+        "restored_files": restored_files,
+        "state": state.build_ui_snapshot(include_preview=False),
+    }
 
 
 # ----------------------------------------------------------------------------

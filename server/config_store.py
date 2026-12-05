@@ -178,6 +178,11 @@ class ConfigStore:
         self._path = self._dir / "config.json"
         self.config = self._load()
 
+    @property
+    def data_dir(self) -> Path:
+        """Resolved directory containing persisted config and plugin state files."""
+        return self._dir
+
     def _load(self) -> HrznConfig:
         if self._path.exists():
             try:
