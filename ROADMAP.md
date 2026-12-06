@@ -23,11 +23,6 @@ This document captures planned hardware upgrades and software integrations beyon
 
 ## 2. Software & Smart Home Integrations
 
-- **Home Assistant MQTT Auto-Discovery Bridge:**
-  - Optional MQTT client inside `STANCE-HRZN-LINK` publishing Home Assistant Discovery payloads so the HUD appears automatically in Home Assistant with zero manual YAML:
-    - `cover`: Motorized HUD flap (open / close / set position).
-    - `light`: `WS2812B` accent LEDs (brightness, RGB color, effects) and TFT backlight control.
-    - `binary_sensor` & `sensor`: `HLK-LD2450` per-zone occupancy, target count, $(X, Y)$ coordinates, speed, and `HRZN-02` battery voltage.
 - **Live 2D Radar Zone Editor (Vue 3 Web UI):**
   - Interactive drag-and-drop canvas in the companion web dashboard displaying live `HLK-LD2450` target dots in real time alongside editable polygonal/rectangular desk detection zones.
 - **Widget Plugin Ecosystem (Server Renderer):**

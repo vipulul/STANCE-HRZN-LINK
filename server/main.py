@@ -9,7 +9,7 @@ from collections import deque
 from contextlib import asynccontextmanager, suppress
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Literal, Optional
 
 from fastapi import Body, FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse, Response
@@ -20,9 +20,11 @@ from server.config_store import (
     ConfigStore,
     DeviceStatus,
     FlapCommand,
+    HaMqttPatch,
     HrznConfig,
     HrznConfigPatch,
 )
+from server.ha_mqtt import HA_LAYOUT_OPTIONS, HaMqttManager
 from server.layout_engine import LayoutEngine, LayoutEvaluationResult
 from server.plugins import (
     get_plugin_manifests,
@@ -76,12 +78,57 @@ class LinkState:
             self.store.config.autoOffWhenFlapClosed and _is_flap_closed(self.store.config)
         )
         self.flap_transitioning: bool = False
+        self.flap_motion_state: Literal["open", "opening", "closing", "closed"] = (
+            "closed" if _is_flap_closed(self.store.config) else "open"
+        )
+        self._last_nonzero_brightness: int = (
+            self.store.config.brightness if self.store.config.brightness > 0 else 200
+        )
         self._close_blank_task: Optional[asyncio.Task[None]] = None
+        self._flap_motion_task: Optional[asyncio.Task[None]] = None
         self._stream_wake_event: Optional[asyncio.Event] = None
+        self._mqtt_states_hook: Optional[Callable[[], None]] = None
+        self._mqtt_config_hook: Optional[Callable[[], None]] = None
+        self._mqtt_status_hook: Optional[Callable[[], dict[str, Any]]] = None
         self._lock = asyncio.Lock()
         self._ws_send_lock = asyncio.Lock()
         self.add_log("system", "server_init", "HRZN-LINK coordinator initialized")
         self.refresh_preview_cache()
+
+    def attach_mqtt_hooks(
+        self,
+        publish_states_fn: Callable[[], None],
+        notify_config_fn: Callable[[], None],
+        status_fn: Callable[[], dict[str, Any]],
+    ) -> None:
+        """Bind HaMqttManager callbacks after LinkState initialization."""
+        self._mqtt_states_hook = publish_states_fn
+        self._mqtt_config_hook = notify_config_fn
+        self._mqtt_status_hook = status_fn
+
+    def _notify_mqtt_states(self) -> None:
+        if self._mqtt_states_hook is not None:
+            self._mqtt_states_hook()
+
+    def _notify_mqtt_config(self) -> None:
+        if self._mqtt_config_hook is not None:
+            self._mqtt_config_hook()
+
+    def get_mqtt_snapshot(self) -> dict[str, Any]:
+        """Return runtime state snapshot published to Home Assistant MQTT entities."""
+        cfg = self.store.config
+        dev = self.device_status
+        return {
+            "flap_motion_state": self.flap_motion_state,
+            "flap_position_pct": cfg.target_angle_pct,
+            "display_blanked": self.display_blanked,
+            "brightness": cfg.brightness,
+            "layout_mode": cfg.layout_mode,
+            "manual_layout": cfg.manual_layout,
+            "device_connected": dev.connected,
+            "rssi_dbm": dev.rssi_dbm,
+            "fw_version": dev.fw_version,
+        }
 
     def _get_stream_wake_event(self) -> asyncio.Event:
         if self._stream_wake_event is None:
@@ -114,16 +161,59 @@ class LinkState:
             self._close_blank_task = None
         self.flap_transitioning = False
 
+    def cancel_pending_flap_motion(self) -> None:
+        """Cancel any pending flap open/close motion completion timer."""
+        if self._flap_motion_task is not None:
+            self._flap_motion_task.cancel()
+            self._flap_motion_task = None
+
+    def _schedule_flap_motion_settle(
+        self,
+        target_settled: Literal["open", "closed"],
+        duration_ms: Optional[int] = None,
+    ) -> None:
+        """Mark motion finished (`open` or `closed`) once the servo sweep completes."""
+        self.cancel_pending_flap_motion()
+        sweep_ms = (
+            duration_ms
+            if (duration_ms is not None and duration_ms > 0)
+            else self.store.config.sweep_duration_ms
+        )
+        delay_ms = sweep_ms + 100
+        self._flap_motion_task = asyncio.create_task(
+            self._complete_flap_motion_after(delay_ms / 1000.0, target_settled)
+        )
+
+    async def _complete_flap_motion_after(
+        self,
+        delay_s: float,
+        target_settled: Literal["open", "closed"],
+    ) -> None:
+        try:
+            await asyncio.sleep(delay_s)
+        except asyncio.CancelledError:
+            return
+        self._flap_motion_task = None
+        closed_now = _is_flap_closed(self.store.config)
+        if target_settled == "closed" and closed_now:
+            self.flap_motion_state = "closed"
+        elif target_settled == "open" and not closed_now:
+            self.flap_motion_state = "open"
+        self._notify_mqtt_states()
+
     async def _enter_display_blank(self, reason: str = "flap_closed") -> None:
         """Turn off TFT backlight (0) without overwriting saved target brightness."""
         self.flap_transitioning = False
         self.display_blanked = True
+        if _is_flap_closed(self.store.config):
+            self.flap_motion_state = "closed"
         await self.send_device_json({"type": "set_brightness", "brightness": 0})
         self.add_log(
             "display",
             "auto_blank_on",
             f"reason={reason}; TFT backlight=0, frame streaming paused",
         )
+        self._notify_mqtt_states()
         await self.broadcast_ui(include_preview=False)
 
     async def _exit_display_blank(
@@ -146,6 +236,7 @@ class LinkState:
                 "auto_blank_off",
                 f"reason={reason}; restored brightness={self.store.config.brightness}/255, streaming resumed",
             )
+        self._notify_mqtt_states()
         self.wake_stream_loop()
 
     def _schedule_close_blank(self, duration_ms: Optional[int] = None) -> None:
@@ -249,6 +340,7 @@ class LinkState:
             "renderer_mode": "playwright" if self.playwright_capture.is_ready else "pillow-fallback",
             "display_blanked": self.display_blanked,
             "flap_transitioning": self.flap_transitioning,
+            "mqtt": self._mqtt_status_hook() if self._mqtt_status_hook is not None else None,
             "logs": list(self.ws_logs),
         }
         if include_preview:
@@ -312,10 +404,15 @@ class LinkState:
 
         closing = _is_flap_closed(updated)
         if not closing:
+            self.flap_motion_state = "opening"
+            self._schedule_flap_motion_settle("open", duration_ms=cmd.duration_ms)
             if self.display_blanked or self.flap_transitioning:
                 await self._exit_display_blank(reason="flap_opening", send_brightness=True)
             else:
                 self.wake_stream_loop()
+        else:
+            self.flap_motion_state = "closing"
+            self._schedule_flap_motion_settle("closed", duration_ms=cmd.duration_ms)
 
         self.add_log("ui", "flap_move", f"state={cmd.state} target={target_pct}%")
         await self.send_device_json(ws_cmd)
@@ -323,10 +420,13 @@ class LinkState:
         if closing and updated.autoOffWhenFlapClosed and not self.display_blanked:
             self._schedule_close_blank(duration_ms=cmd.duration_ms)
 
+        self._notify_mqtt_states()
         await self.broadcast_ui(include_preview=not self.is_rendering_paused())
         return self.build_ui_snapshot(include_preview=False)
 
     async def apply_brightness(self, cmd: BrightnessCommand) -> dict[str, Any]:
+        if cmd.brightness > 0:
+            self._last_nonzero_brightness = cmd.brightness
         self.store.update(HrznConfigPatch(brightness=cmd.brightness))
         self.refresh_layout()
         if self.should_suppress_brightness():
@@ -338,13 +438,41 @@ class LinkState:
         else:
             self.add_log("ui", "set_brightness", f"brightness={cmd.brightness}/255")
             await self.send_device_json({"type": "set_brightness", "brightness": cmd.brightness})
+        self._notify_mqtt_states()
         await self.broadcast_ui(include_preview=False)
+        return self.build_ui_snapshot(include_preview=False)
+
+    async def apply_ha_display_command(
+        self,
+        cmd_state: str,
+        brightness: Optional[int],
+    ) -> dict[str, Any]:
+        """Handle inbound Home Assistant MQTT Light ON/OFF and brightness commands."""
+        if cmd_state == "OFF" or brightness == 0:
+            target = 0
+        elif brightness is not None:
+            target = max(1, min(255, int(brightness)))
+        else:
+            current = self.store.config.brightness
+            target = current if current > 0 else self._last_nonzero_brightness
+        return await self.apply_brightness(BrightnessCommand(brightness=target))
+
+    async def apply_ha_layout_command(self, option: str) -> dict[str, Any]:
+        """Handle inbound Home Assistant MQTT Layout select option updates."""
+        if option == "dynamic":
+            return await self.apply_config_patch(HrznConfigPatch(layout_mode="dynamic"))
+        if option in HA_LAYOUT_OPTIONS:
+            return await self.apply_config_patch(
+                HrznConfigPatch(layout_mode="manual", manual_layout=option)  # type: ignore[arg-type]
+            )
         return self.build_ui_snapshot(include_preview=False)
 
     async def apply_config_patch(self, patch: HrznConfigPatch) -> dict[str, Any]:
         prev = self.store.config
         updated = self.store.update(patch)
         self.refresh_layout()
+        if updated.brightness > 0:
+            self._last_nonzero_brightness = updated.brightness
 
         if (
             updated.servo_closed_us != prev.servo_closed_us
@@ -359,9 +487,16 @@ class LinkState:
             updated.flap_state != prev.flap_state
             or updated.target_angle_pct != prev.target_angle_pct
         ):
-            if not _is_flap_closed(updated) and (self.display_blanked or self.flap_transitioning):
-                await self._exit_display_blank(reason="config_flap_open", send_brightness=True)
-                brightness_already_sent = True
+            closing = _is_flap_closed(updated)
+            if not closing:
+                self.flap_motion_state = "opening"
+                self._schedule_flap_motion_settle("open")
+                if self.display_blanked or self.flap_transitioning:
+                    await self._exit_display_blank(reason="config_flap_open", send_brightness=True)
+                    brightness_already_sent = True
+            else:
+                self.flap_motion_state = "closing"
+                self._schedule_flap_motion_settle("closed")
             await self.send_device_json(
                 {
                     "type": "flap_move",
@@ -369,7 +504,7 @@ class LinkState:
                     "position_pct": updated.target_angle_pct,
                 }
             )
-            if _is_flap_closed(updated) and updated.autoOffWhenFlapClosed and not self.display_blanked:
+            if closing and updated.autoOffWhenFlapClosed and not self.display_blanked:
                 self._schedule_close_blank()
 
         if updated.autoOffWhenFlapClosed != prev.autoOffWhenFlapClosed:
@@ -396,8 +531,12 @@ class LinkState:
         ):
             self.renderer.reset_diff_state()
 
+        if patch.ha_mqtt is not None:
+            self._notify_mqtt_config()
+
         changed_keys = list(patch.model_dump(exclude_none=True).keys())
         self.add_log("ui", "update_config", f"updated {', '.join(changed_keys) or 'config'}")
+        self._notify_mqtt_states()
         paused = self.is_rendering_paused()
         if not paused:
             await self.update_preview_frame()
@@ -464,6 +603,22 @@ class LinkState:
 
 
 state = LinkState()
+ha_mqtt = HaMqttManager(
+    get_config=lambda: state.store.config.ha_mqtt,
+    get_state_snapshot=state.get_mqtt_snapshot,
+    on_flap_command=lambda flap_state, pos_pct: state.apply_flap(
+        FlapCommand(state=flap_state, position_pct=pos_pct)  # type: ignore[arg-type]
+    ),
+    on_display_command=state.apply_ha_display_command,
+    on_layout_command=state.apply_ha_layout_command,
+    on_log=lambda event, msg, lvl: state.add_log("ha_mqtt", event, msg, level=lvl),
+    on_status_change=lambda: state.broadcast_ui(include_preview=False),
+)
+state.attach_mqtt_hooks(
+    publish_states_fn=ha_mqtt.publish_states,
+    notify_config_fn=ha_mqtt.notify_config_changed,
+    status_fn=ha_mqtt.get_status,
+)
 updater = UpdateManager(
     repo_root=REPO_ROOT,
     on_log=lambda step, msg, lvl: state.add_log(
@@ -524,14 +679,17 @@ async def frame_stream_loop() -> None:
 
 @asynccontextmanager
 async def lifespan(_: FastAPI):
+    ha_mqtt.start(asyncio.get_running_loop())
     task = asyncio.create_task(frame_stream_loop())
     try:
         yield
     finally:
         state.cancel_pending_close_blank()
+        state.cancel_pending_flap_motion()
         task.cancel()
         with suppress(asyncio.CancelledError):
             await task
+        await ha_mqtt.stop()
         await state.playwright_capture.stop()
 
 
@@ -556,6 +714,7 @@ async def health_check() -> dict[str, Any]:
         "boot_id": updater.boot_id,
         "device_connected": state.device_status.connected,
         "display_blanked": state.display_blanked,
+        "mqtt_connected": ha_mqtt.is_connected,
         "renderer_mode": "playwright" if state.playwright_capture.is_ready else "pillow-fallback",
     }
 
@@ -618,6 +777,26 @@ async def move_flap(cmd: FlapCommand) -> dict[str, Any]:
 @app.post("/api/brightness")
 async def set_brightness(cmd: BrightnessCommand) -> dict[str, Any]:
     return await state.apply_brightness(cmd)
+
+
+@app.get("/api/mqtt/status")
+async def get_mqtt_status() -> dict[str, Any]:
+    return ha_mqtt.get_status()
+
+
+@app.post("/api/mqtt/test")
+async def test_mqtt_connection(
+    patch: Optional[HaMqttPatch] = Body(default=None),
+) -> dict[str, Any]:
+    if patch is not None and patch.model_dump(exclude_none=True):
+        await state.apply_config_patch(HrznConfigPatch(ha_mqtt=patch))
+    result = await ha_mqtt.test_or_republish(state.store.config.ha_mqtt)
+    await state.broadcast_ui(include_preview=False)
+    return {
+        **result,
+        "mqtt": ha_mqtt.get_status(),
+        "state": state.build_ui_snapshot(include_preview=False),
+    }
 
 
 @app.get("/api/preview.png")
@@ -809,6 +988,8 @@ async def device_websocket(websocket: WebSocket) -> None:
                 )
                 if state.store.config.autoOffWhenFlapClosed and _is_flap_closed(state.store.config):
                     state.cancel_pending_close_blank()
+                    state.cancel_pending_flap_motion()
+                    state.flap_motion_state = "closed"
                     state.display_blanked = True
                     async with state._ws_send_lock:
                         await websocket.send_text(
@@ -823,6 +1004,7 @@ async def device_websocket(websocket: WebSocket) -> None:
                     state.cancel_pending_close_blank()
                     state.display_blanked = False
                     state.wake_stream_loop()
+                state._notify_mqtt_states()
                 await state.broadcast_ui(include_preview=not state.is_rendering_paused())
 
             elif msg_type == "telemetry_report":
@@ -847,6 +1029,22 @@ async def device_websocket(websocket: WebSocket) -> None:
                     f"flap={state.device_status.flap_position_pct}% "
                     f"fps={state.device_status.fps:.1f}",
                 )
+                if not state.device_status.servo_attached:
+                    if (
+                        state.flap_motion_state == "closing"
+                        and _is_flap_closed(state.store.config)
+                        and state.device_status.flap_position_pct == 0
+                    ):
+                        state.cancel_pending_flap_motion()
+                        state.flap_motion_state = "closed"
+                    elif (
+                        state.flap_motion_state == "opening"
+                        and not _is_flap_closed(state.store.config)
+                        and state.device_status.flap_position_pct == state.store.config.target_angle_pct
+                    ):
+                        state.cancel_pending_flap_motion()
+                        state.flap_motion_state = "open"
+
                 if (
                     state.flap_transitioning
                     and state.store.config.autoOffWhenFlapClosed
@@ -857,6 +1055,7 @@ async def device_websocket(websocket: WebSocket) -> None:
                     state.cancel_pending_close_blank()
                     await state._enter_display_blank(reason="flap_settled_telemetry")
                 else:
+                    state._notify_mqtt_states()
                     await state.broadcast_ui(include_preview=False)
     except WebSocketDisconnect:
         pass
@@ -865,6 +1064,7 @@ async def device_websocket(websocket: WebSocket) -> None:
             state.device_ws = None
             state.device_status.connected = False
             state.add_log("device_ws", "disconnect", "HRZN-01 disconnected", level="warn")
+            state._notify_mqtt_states()
             await state.broadcast_ui()
 
 

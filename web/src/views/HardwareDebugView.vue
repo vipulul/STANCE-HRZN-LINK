@@ -12,11 +12,14 @@ const {
   rendererMode,
   displayBlanked,
   flapTransitioning,
+  mqttStatus,
   combinedLogs,
   saveHardwareConfig,
   sendFlapMove,
   sendBrightness,
   setAutoOffWhenFlapClosed,
+  saveMqttConfig,
+  testMqttConnection,
   clearClientLogs,
   flashStatus,
 } = useHrznState()
@@ -36,6 +39,9 @@ const backupFileInput = ref<HTMLInputElement | null>(null)
 const importingBackup = ref(false)
 const exportingBackup = ref(false)
 const backupStatusMsg = ref<{ text: string; isError: boolean } | null>(null)
+const showMqttPassword = ref(false)
+const testingMqtt = ref(false)
+const mqttFeedback = ref<{ text: string; isError: boolean } | null>(null)
 
 let updatePollTimer: number | null = null
 let restartPollTimer: number | null = null
@@ -485,6 +491,86 @@ const formattedUptime = computed(() => {
 })
 
 const visibleLogs = computed(() => [...combinedLogs.value].reverse())
+
+const mqttBadge = computed(() => {
+  if (mqttStatus.connected) {
+    return {
+      label: 'Connected',
+      dot: 'bg-emerald-400',
+      cls: 'border-emerald-400/50 bg-emerald-500/15 text-emerald-200',
+    }
+  }
+  if (mqttStatus.enabled && mqttStatus.connection_state === 'connecting') {
+    return {
+      label: 'Connecting...',
+      dot: 'bg-cyan-400 animate-pulse',
+      cls: 'border-cyan-400/50 bg-cyan-500/15 text-cyan-200',
+    }
+  }
+  if (mqttStatus.last_error && mqttStatus.enabled) {
+    return {
+      label: 'Disconnected',
+      dot: 'bg-rose-400',
+      cls: 'border-rose-500/40 bg-rose-500/15 text-rose-200',
+    }
+  }
+  return {
+    label: 'Disconnected',
+    dot: 'bg-slate-500',
+    cls: 'border-slate-700 bg-slate-800/80 text-slate-300',
+  }
+})
+
+async function toggleHaMqtt(enabled: boolean) {
+  mqttFeedback.value = null
+  config.ha_mqtt.enabled = enabled
+  const ok = await saveMqttConfig(
+    { enabled },
+    enabled ? 'Home Assistant MQTT enabled' : 'Home Assistant MQTT disabled',
+  )
+  if (ok && enabled && !config.ha_mqtt.broker_host.trim()) {
+    mqttFeedback.value = {
+      text: 'MQTT enabled — enter Broker Host and click Save or Test Connection.',
+      isError: false,
+    }
+  }
+}
+
+async function handleSaveMqtt() {
+  mqttFeedback.value = null
+  const ok = await saveMqttConfig(undefined, 'Home Assistant MQTT settings saved')
+  if (ok) {
+    mqttFeedback.value = {
+      text: config.ha_mqtt.enabled
+        ? 'MQTT settings saved and worker notified.'
+        : 'MQTT settings saved.',
+      isError: false,
+    }
+  } else {
+    mqttFeedback.value = { text: 'Failed to save MQTT settings', isError: true }
+  }
+}
+
+async function handleTestMqtt() {
+  testingMqtt.value = true
+  mqttFeedback.value = null
+  try {
+    const res = await testMqttConnection()
+    if (res.ok) {
+      mqttFeedback.value = {
+        text: res.message || 'Connected and Home Assistant discovery payloads published.',
+        isError: false,
+      }
+    } else {
+      mqttFeedback.value = {
+        text: res.error || 'Failed to connect to MQTT broker.',
+        isError: true,
+      }
+    }
+  } finally {
+    testingMqtt.value = false
+  }
+}
 
 function applyResolution(w: number, h: number) {
   config.display_width = w
@@ -1243,6 +1329,177 @@ function formatLogTime(iso: string): string {
             @click="sendBrightness(preset.val)"
           >
             {{ preset.label }}
+          </button>
+        </div>
+      </div>
+
+      <!-- Home Assistant (MQTT) Auto-Discovery Card -->
+      <div
+        class="rounded-xl border border-slate-800 bg-slate-900/60 p-5 shadow-lg"
+        @input="hasUnsavedConfig = true"
+        @change="hasUnsavedConfig = true"
+      >
+        <div class="mb-4 flex items-start justify-between gap-3">
+          <div>
+            <h2 class="font-mono text-sm font-semibold uppercase tracking-wider text-cyan-300">
+              Home Assistant (MQTT)
+            </h2>
+            <p class="text-xs text-slate-400">
+              Retained auto-discovery under <code class="text-slate-300">homeassistant/...</code> (flap, display, layout &amp; RSSI)
+            </p>
+          </div>
+          <span
+            class="inline-flex shrink-0 items-center gap-1.5 rounded border px-2.5 py-0.5 font-mono text-[11px] font-semibold"
+            :class="mqttBadge.cls"
+          >
+            <span class="h-1.5 w-1.5 rounded-full" :class="mqttBadge.dot" />
+            {{ mqttBadge.label }}
+          </span>
+        </div>
+
+        <!-- Enable Home Assistant MQTT Toggle -->
+        <div class="mb-4 flex items-center justify-between gap-4 rounded-lg border border-slate-800 bg-slate-950/60 px-3.5 py-3">
+          <div class="min-w-0">
+            <div class="text-xs font-medium text-slate-200">
+              Enable Home Assistant MQTT
+            </div>
+            <p class="mt-0.5 text-[11px] text-slate-400">
+              Publishes LWT availability on <code class="text-slate-300">{{ (config.ha_mqtt.topic_prefix || 'stance/hrzn01').replace(/^\/+|\/+$/g, '') || 'stance/hrzn01' }}/availability</code>
+            </p>
+          </div>
+
+          <button
+            type="button"
+            role="switch"
+            :aria-checked="config.ha_mqtt.enabled"
+            :disabled="saving"
+            class="relative inline-flex h-6 w-11 shrink-0 cursor-pointer items-center rounded-full border transition-colors focus:outline-none focus:ring-2 focus:ring-cyan-500/50 disabled:cursor-not-allowed disabled:opacity-50"
+            :class="
+              config.ha_mqtt.enabled
+                ? 'border-cyan-400/60 bg-cyan-500/30'
+                : 'border-slate-700 bg-slate-800'
+            "
+            @click="toggleHaMqtt(!config.ha_mqtt.enabled)"
+          >
+            <span
+              class="inline-block h-4 w-4 transform rounded-full transition-transform"
+              :class="
+                config.ha_mqtt.enabled
+                  ? 'translate-x-6 bg-cyan-300'
+                  : 'translate-x-1 bg-slate-400'
+              "
+            />
+          </button>
+        </div>
+
+        <div class="grid gap-3 sm:grid-cols-2">
+          <div>
+            <label class="mb-1 block text-xs text-slate-400">Broker Host</label>
+            <input
+              v-model="config.ha_mqtt.broker_host"
+              type="text"
+              placeholder="192.168.1.10"
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="mb-1 block text-xs text-slate-400">Broker Port</label>
+            <input
+              v-model.number="config.ha_mqtt.broker_port"
+              type="number"
+              min="1"
+              max="65535"
+              placeholder="1883"
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="mb-1 block text-xs text-slate-400">Username</label>
+            <input
+              v-model="config.ha_mqtt.username"
+              type="text"
+              autocomplete="off"
+              placeholder="Optional"
+              class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+            />
+          </div>
+
+          <div>
+            <label class="mb-1 block text-xs text-slate-400">Password</label>
+            <div class="flex gap-1.5">
+              <input
+                v-model="config.ha_mqtt.password"
+                :type="showMqttPassword ? 'text' : 'password'"
+                autocomplete="new-password"
+                placeholder="Optional"
+                class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+              />
+              <button
+                type="button"
+                class="shrink-0 rounded-lg border border-slate-700 bg-slate-950 px-2.5 py-2 font-mono text-[11px] text-slate-300 hover:border-cyan-500/50 hover:text-cyan-200"
+                @click="showMqttPassword = !showMqttPassword"
+              >
+                {{ showMqttPassword ? 'Hide' : 'Show' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div class="mt-3">
+          <label class="mb-1 block text-xs text-slate-400">Topic Prefix</label>
+          <input
+            v-model="config.ha_mqtt.topic_prefix"
+            type="text"
+            placeholder="stance/hrzn01"
+            class="w-full rounded-lg border border-slate-700 bg-slate-950 px-3 py-2 font-mono text-xs text-slate-100 placeholder:text-slate-600 focus:border-cyan-500 focus:outline-none"
+          />
+        </div>
+
+        <div
+          v-if="mqttFeedback"
+          class="mt-3 rounded-lg border px-3 py-2 font-mono text-[11px]"
+          :class="
+            mqttFeedback.isError
+              ? 'border-rose-500/40 bg-rose-500/10 text-rose-200'
+              : 'border-emerald-500/40 bg-emerald-500/10 text-emerald-200'
+          "
+        >
+          {{ mqttFeedback.text }}
+        </div>
+
+        <div
+          v-else-if="mqttStatus.last_error && mqttStatus.enabled && !mqttStatus.connected"
+          class="mt-3 rounded-lg border border-rose-500/40 bg-rose-500/10 px-3 py-2 font-mono text-[11px] text-rose-200"
+        >
+          {{ mqttStatus.last_error }}
+        </div>
+
+        <div
+          v-if="mqttStatus.last_discovery_at"
+          class="mt-2 font-mono text-[10px] text-slate-500"
+        >
+          Last discovery publish: {{ formatLogTime(mqttStatus.last_discovery_at) }} UTC
+        </div>
+
+        <div class="mt-4 grid gap-3 sm:grid-cols-2">
+          <button
+            type="button"
+            :disabled="saving || testingMqtt"
+            class="rounded-lg bg-cyan-500/20 px-4 py-2 font-mono text-xs font-semibold text-cyan-200 ring-1 ring-cyan-500/40 transition hover:bg-cyan-500/30 disabled:opacity-50"
+            @click="handleSaveMqtt"
+          >
+            {{ saving && !testingMqtt ? 'Saving...' : 'Save MQTT Settings' }}
+          </button>
+
+          <button
+            type="button"
+            :disabled="testingMqtt || saving"
+            class="rounded-lg border border-emerald-500/40 bg-emerald-500/15 px-4 py-2 font-mono text-xs font-semibold text-emerald-200 transition hover:bg-emerald-500/25 disabled:opacity-50"
+            @click="handleTestMqtt"
+          >
+            {{ testingMqtt ? 'Testing...' : 'Test Connection / Re-Publish Discovery' }}
           </button>
         </div>
       </div>

@@ -46,6 +46,54 @@ class DynamicRulesPatch(BaseModel):
     event_hold_seconds: Optional[int] = Field(default=None, ge=1, le=300)
 
 
+class HaMqttConfig(BaseModel):
+    """Home Assistant MQTT broker and Auto-Discovery configuration."""
+
+    enabled: bool = False
+    broker_host: str = Field(default="", max_length=255)
+    broker_port: int = Field(default=1883, ge=1, le=65535)
+    username: str = Field(default="", max_length=128)
+    password: str = Field(default="", max_length=256)
+    topic_prefix: str = Field(default="stance/hrzn01", max_length=128)
+
+    @field_validator("broker_host", mode="before")
+    @classmethod
+    def _clean_broker_host(cls, value: Any) -> str:
+        return str(value or "").strip()
+
+    @field_validator("topic_prefix", mode="before")
+    @classmethod
+    def _clean_topic_prefix(cls, value: Any) -> str:
+        cleaned = str(value or "").strip().strip("/")
+        return cleaned or "stance/hrzn01"
+
+
+class HaMqttPatch(BaseModel):
+    """Partial update payload for Home Assistant MQTT settings."""
+
+    enabled: Optional[bool] = None
+    broker_host: Optional[str] = Field(default=None, max_length=255)
+    broker_port: Optional[int] = Field(default=None, ge=1, le=65535)
+    username: Optional[str] = Field(default=None, max_length=128)
+    password: Optional[str] = Field(default=None, max_length=256)
+    topic_prefix: Optional[str] = Field(default=None, max_length=128)
+
+    @field_validator("broker_host", mode="before")
+    @classmethod
+    def _clean_broker_host(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        return str(value).strip()
+
+    @field_validator("topic_prefix", mode="before")
+    @classmethod
+    def _clean_topic_prefix(cls, value: Any) -> Optional[str]:
+        if value is None:
+            return None
+        cleaned = str(value).strip().strip("/")
+        return cleaned or "stance/hrzn01"
+
+
 class HrznConfig(BaseModel):
     """Server-side persisted configuration synced to HRZN-01 on connect."""
 
@@ -74,6 +122,7 @@ class HrznConfig(BaseModel):
     grid_slots: list[Optional[str]] = Field(default_factory=lambda: ["clock", None, None, None])
     plugin_configs: dict[str, dict[str, Any]] = Field(default_factory=get_default_plugin_configs)
     dynamic_rules: DynamicRulesConfig = Field(default_factory=DynamicRulesConfig)
+    ha_mqtt: HaMqttConfig = Field(default_factory=HaMqttConfig)
 
     @field_validator("grid_slots", mode="before")
     @classmethod
@@ -141,6 +190,7 @@ class HrznConfigPatch(BaseModel):
     grid_slots: Optional[list[Optional[str]]] = None
     plugin_configs: Optional[dict[str, dict[str, Any]]] = None
     dynamic_rules: Optional[DynamicRulesPatch] = None
+    ha_mqtt: Optional[HaMqttPatch] = None
 
 
 class FlapCommand(BaseModel):
@@ -234,6 +284,14 @@ class ConfigStore:
                 **incoming_rules,
             }
             updates["dynamic_rules"] = DynamicRulesConfig.model_validate(merged_rules)
+
+        if "ha_mqtt" in updates:
+            incoming_mqtt = updates.pop("ha_mqtt")
+            merged_mqtt = {
+                **self.config.ha_mqtt.model_dump(),
+                **incoming_mqtt,
+            }
+            updates["ha_mqtt"] = HaMqttConfig.model_validate(merged_mqtt)
 
         if "grid_slots" in updates:
             updates["grid_slots"] = _normalize_slots(updates["grid_slots"])

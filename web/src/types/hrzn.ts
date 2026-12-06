@@ -20,6 +20,27 @@ export interface DynamicRulesConfig {
   event_hold_seconds: number
 }
 
+export interface HaMqttConfig {
+  enabled: boolean
+  broker_host: string
+  broker_port: number
+  username: string
+  password: string
+  topic_prefix: string
+}
+
+export interface HaMqttStatus {
+  enabled: boolean
+  configured: boolean
+  connected: boolean
+  connection_state: string
+  broker: string
+  topic_prefix: string
+  last_connected_at: string | null
+  last_discovery_at: string | null
+  last_error: string | null
+}
+
 export interface HrznConfig {
   servo_closed_us: number
   servo_open_us: number
@@ -41,6 +62,7 @@ export interface HrznConfig {
   grid_slots: Array<string | null>
   plugin_configs: Record<string, Record<string, unknown>>
   dynamic_rules: DynamicRulesConfig
+  ha_mqtt: HaMqttConfig
 }
 
 export interface DeviceStatus {
@@ -122,6 +144,7 @@ export interface StateSnapshot {
   renderer_mode?: 'playwright' | 'pillow-fallback'
   display_blanked?: boolean
   flap_transitioning?: boolean
+  mqtt?: HaMqttStatus | null
   logs?: WsLogEntry[]
   preview_data_url?: string
 }

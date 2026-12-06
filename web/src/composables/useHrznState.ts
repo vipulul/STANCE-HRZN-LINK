@@ -4,6 +4,8 @@ import type {
   DeviceStatus,
   FlapState,
   GridLayoutId,
+  HaMqttConfig,
+  HaMqttStatus,
   HrznConfig,
   LayoutEvaluationResult,
   LayoutMode,
@@ -61,6 +63,26 @@ const config = reactive<HrznConfig>({
     night_style_preset: 'minimal',
     event_hold_seconds: 12,
   },
+  ha_mqtt: {
+    enabled: false,
+    broker_host: '',
+    broker_port: 1883,
+    username: '',
+    password: '',
+    topic_prefix: 'stance/hrzn01',
+  },
+})
+
+const mqttStatus = reactive<HaMqttStatus>({
+  enabled: false,
+  configured: false,
+  connected: false,
+  connection_state: 'disabled',
+  broker: '',
+  topic_prefix: 'stance/hrzn01',
+  last_connected_at: null,
+  last_discovery_at: null,
+  last_error: null,
 })
 
 const device = reactive<DeviceStatus>({
@@ -159,6 +181,9 @@ function applySnapshot(snapshot: StateSnapshot, forceConfigSync = false) {
   }
   if (snapshot.flap_transitioning !== undefined) {
     flapTransitioning.value = Boolean(snapshot.flap_transitioning)
+  }
+  if (snapshot.mqtt) {
+    Object.assign(mqttStatus, snapshot.mqtt)
   }
   if (snapshot.logs) {
     serverLogs.value = snapshot.logs
@@ -441,6 +466,74 @@ async function setAutoOffWhenFlapClosed(enabled: boolean) {
   )
 }
 
+async function saveMqttConfig(
+  patch?: Partial<HaMqttConfig>,
+  successMessage = 'Home Assistant MQTT settings saved',
+): Promise<boolean> {
+  const nextMqtt: HaMqttConfig = {
+    ...config.ha_mqtt,
+    ...patch,
+    broker_port: Number(patch?.broker_port ?? config.ha_mqtt.broker_port) || 1883,
+  }
+  config.ha_mqtt = nextMqtt
+  const ok = await updateConfigPatch({ ha_mqtt: nextMqtt }, successMessage)
+  if (ok) {
+    hasUnsavedConfig.value = false
+  }
+  return ok
+}
+
+interface MqttTestResponse {
+  ok: boolean
+  connected: boolean
+  message?: string
+  error?: string
+  mqtt?: HaMqttStatus
+  state?: StateSnapshot
+}
+
+async function testMqttConnection(patch?: Partial<HaMqttConfig>): Promise<MqttTestResponse> {
+  const payload: HaMqttConfig = {
+    ...config.ha_mqtt,
+    ...patch,
+    broker_port: Number(patch?.broker_port ?? config.ha_mqtt.broker_port) || 1883,
+  }
+  config.ha_mqtt = payload
+  saving.value = true
+  try {
+    const res = await fetch('/api/mqtt/test', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      cache: 'no-store',
+      body: JSON.stringify(payload),
+    })
+    const data = (await res.json()) as MqttTestResponse & { detail?: string }
+    if (!res.ok) {
+      const errText = data.detail || data.error || `MQTT test failed (HTTP ${res.status})`
+      flashStatus(errText)
+      return { ok: false, connected: false, error: errText }
+    }
+    if (data.state) {
+      applySnapshot(data.state, true)
+    } else if (data.mqtt) {
+      Object.assign(mqttStatus, data.mqtt)
+    }
+    hasUnsavedConfig.value = false
+    if (data.ok) {
+      flashStatus(data.message || 'MQTT discovery published')
+    } else {
+      flashStatus(data.error || 'MQTT connection failed')
+    }
+    return data
+  } catch {
+    const errText = 'Network error testing MQTT connection'
+    flashStatus(errText)
+    return { ok: false, connected: false, error: errText }
+  } finally {
+    saving.value = false
+  }
+}
+
 async function setLayoutMode(mode: LayoutMode) {
   await updateConfigPatch(
     { layout_mode: mode },
@@ -498,6 +591,7 @@ export function useHrznState() {
     rendererMode,
     displayBlanked,
     flapTransitioning,
+    mqttStatus,
     plugins,
     serverLogs,
     clientLogs,
@@ -516,6 +610,8 @@ export function useHrznState() {
     sendFlapMove,
     sendBrightness,
     setAutoOffWhenFlapClosed,
+    saveMqttConfig,
+    testMqttConnection,
     setLayoutMode,
     setManualLayout,
     assignSlot,

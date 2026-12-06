@@ -35,12 +35,21 @@ Future hardware and smart-home plans are tracked separately in [`ROADMAP.md`](RO
 - **Single-Port Serving (`8080`):** FastAPI serves the built Vue 3 frontend (`web/dist/`), REST API (`/api/*`), device WebSocket (`/ws/device`), and dashboard WebSocket (`/ws/ui`) on port `8080`.
 - **Standard Arduino Tooling:** Firmware uses standard `.ino` sketches compatible with both **Arduino IDE 2.x** and **`arduino-cli`** (no PlatformIO).
 
+### Key Features (V1 — `HRZN-01`)
+- **Home Assistant MQTT Auto-Discovery (`server/ha_mqtt.py`):** Persistent MQTT bridge with LWT (`<topicPrefix>/availability` `online` / `offline`), auto-reconnect, and retained discovery payloads under `homeassistant/...` grouped into a single **STANCE HRZN-01** device (`STANCE Labs` / `HRZN-01`):
+  - `cover` (**HRZN-01 Flap**): `OPEN` / `CLOSE` commands & `open` / `opening` / `closing` / `closed` state sync.
+  - `light` (**HRZN-01 Display**): `ON` / `OFF` & `0–255` (`0–100%`) brightness synced bidirectionally with TFT backlight PWM.
+  - `select` (**HRZN-01 Layout**): `["dynamic", "1x1", "2x1", "2-big-1-small", "2x2"]` synced bidirectionally with `LayoutEngine`.
+  - `sensor` (**HRZN-01 Wi-Fi RSSI**): Live diagnostic Wi-Fi signal strength (`dBm`).
+- **Auto-Blank Display When Flap Is Closed:** Automatically turns off TFT backlight (`0`) and pauses Playwright/WebSocket frame rendering once closed, restoring saved target brightness immediately on open.
+- **Modular HUD Plugins, Dynamic Layout & 1-Click Maintenance:** Hot-reloadable `./plugins/` architecture, Chromium/Playwright capture with bundled `JetBrains Mono` webfonts, priority/event/night layout rules, 1-click GitHub updater, and configuration/token backup export/import on `/settings`.
+
 ---
 
 ## Tech Stack (V1 — `HRZN-01`)
 
 - **Firmware (`firmware/hrzn_firmware/`):** ESP32-S3 Arduino (`LovyanGFX`, `ArduinoJson`, `WebSockets`, `ESP32Servo`)
-- **Backend (`server/`):** Python 3.12, FastAPI, Uvicorn, Pillow, NumPy, Pydantic
+- **Backend (`server/`):** Python 3.12, FastAPI, Uvicorn, Playwright, Pillow, NumPy, Pydantic, `paho-mqtt`
 - **Frontend (`web/`):** Vue 3, Vite, TypeScript, Tailwind CSS
 
 ---
@@ -64,9 +73,11 @@ stance-hrzn-link/
 │   │   ├── hud_renderer.py     # NumPy mirroring, RGB565/JPEG packetizer & Pillow fallback
 │   │   └── playwright_capture.py
 │   ├── config_store.py
+│   ├── ha_mqtt.py              # Home Assistant MQTT Auto-Discovery & state bridge
 │   ├── layout_engine.py
 │   ├── main.py
-│   └── requirements.txt
+│   ├── requirements.txt
+│   └── updater.py
 ├── web/                        # Vue 3 + Vite + TypeScript + Tailwind companion UI
 ├── hardware/                   # CAD STLs, wiring diagrams, and BOM (HRZN-01)
 ├── docs/
@@ -75,7 +86,7 @@ stance-hrzn-link/
 │   └── RECOMMENDATIONS.md      # HUD plugin visual, spacing & alignment guide
 ├── Dockerfile                  # Multi-stage build (Vue dist -> Python 3.12 FastAPI)
 ├── docker-compose.yml          # Single-port 8080 service definition
-├── ROADMAP.md                  # Future HRZN-02 hardware & Home Assistant integrations
+├── ROADMAP.md                  # Future HRZN-02 hardware & radar integrations
 └── README.md
 ```
 
